@@ -131,43 +131,24 @@ function toScene(x, y, z = 0) { return new THREE.Vector3(x, z, -y); }
 // that correctly-positioned car doesn't look like it's drifting off a
 // thin centerline on any road with more than one lane.
 
-// Perpendicular offset of a polyline in the ground (XZ) plane, using each
-// point's local direction of travel (averaged from its neighbors) as the
-// tangent — used both to build each lane's road-surface ribbon and to
-// mark its left/right edges.
+// Keep markings at a constant lateral distance from the lane through bends.
 function offsetPolyline(points, offset) {
-  return points.map((p, i) => {
-    const prev = points[Math.max(i - 1, 0)];
-    const next = points[Math.min(i + 1, points.length - 1)];
-    const dir = new THREE.Vector2(next.x - prev.x, next.z - prev.z).normalize();
-    const normal = new THREE.Vector2(-dir.y, dir.x);
-    return new THREE.Vector3(p.x + normal.x * offset, p.y, p.z + normal.y * offset);
+  const normals = points.slice(1).map((point, i) => {
+    const previous = points[i];
+    return new THREE.Vector2(point.z - previous.z, previous.x - point.x).normalize();
+  });
+  return points.map((point, i) => {
+    const incoming = normals[Math.max(0, i - 1)];
+    const outgoing = normals[Math.min(i, normals.length - 1)];
+    const normal = incoming.clone().add(outgoing).normalize();
+    const scale = offset / Math.max(0.5, normal.dot(outgoing));
+    return new THREE.Vector3(point.x + normal.x * scale, point.y, point.z + normal.y * scale);
   });
 }
 
-// Lane shapes come in junction-free (see sumo_bridge) — real junction
-// footprints are drawn separately as their own patch (drawJunctions,
-// below), which is what actually closes the visual gap at intersections
-// now, geometrically correct regardless of how sharply a road turns there.
-// This is just a small safety-margin overlap against any hairline sub-meter
-// gap between an edge's exact endpoint and the junction polygon's boundary
-// — not the primary gap-closing mechanism it used to be (that was a much
-// larger 15m straight-line extrapolation, which only worked where a road
-// kept going roughly straight through the intersection; at an actual turn,
-// two straight extensions going in different directions just crossed each
-// other in a wedge instead of aligning).
-const LANE_EXTEND_M = 2;
-// Marking lines (dashed dividers, solid outer edges, yellow center line)
-// get their own, longer extension — the filled surface has to stay
-// conservative here because a straight extrapolation is what caused the
-// self-intersecting tangle at turns before real junction patches existed,
-// but that risk doesn't apply to a thin line the same way (a line's
-// occasional minor kink at a sharp corner is far less visible than the
-// hole/pinch it caused on a filled surface). Without this, lines only
-// poked ~2m into a junction that can easily be 15-20m across, leaving a
-// visible gap in the painted lines even though the pavement itself (via
-// the real junction patch) is already fully connected.
-const LINE_EXTEND_M = 10;
+// Pavement overlaps the junction patch slightly. Painted boundaries end
+// at the original SUMO lane endpoints so they stay out of the crossing.
+const LANE_EXTEND_M = 0.35;
 function extendEnds(points, dist) {
   if (points.length < 2) return points;
   const startDir = new THREE.Vector2(
@@ -196,7 +177,7 @@ function extendEnds(points, dist) {
 // the standard "bevel join" technique for offsetting a polyline. This
 // keeps the geometry itself robust even though the extension above is
 // what actually closes the inter-edge gaps.
-function buildLaneSurface(centerPts, width, linePts) {
+function buildLaneSurface(centerPts, width) {
   const half = width / 2;
   const positions = [];
   const segLeftA = [], segRightA = [], segLeftB = [], segRightB = [];
@@ -228,11 +209,7 @@ function buildLaneSurface(centerPts, width, linePts) {
   geom.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
   geom.computeVertexNormals();
 
-  // Boundary-marking lines use the separately, more generously extended
-  // linePts (see LINE_EXTEND_M) rather than the surface's own centerPts.
-  const left = offsetPolyline(linePts, half);
-  const right = offsetPolyline(linePts, -half);
-  return { geom, left, right };
+  return geom;
 }
 
 const laneSurfaceMat = new THREE.MeshStandardMaterial({ color: 0x33383f, side: THREE.DoubleSide });
@@ -251,82 +228,70 @@ function markingLine(points, material) {
   return line;
 }
 
-// Rough "are these two boundaries actually the same physical seam" check —
-// compares the midpoint of each polyline rather than requiring identical
-// sampling between the forward/reverse edges.
-function boundaryDistance(a, b) {
-  const pa = a[Math.floor(a.length / 2)];
-  const pb = b[Math.floor(b.length / 2)];
-  return pa.distanceTo(pb);
+// Opposing sides of the same pavement meet in reverse order. Check both
+// ends so a nearby crossing, merge, or separate carriageway stays white.
+function opposingBoundaryDistance(a, b) {
+  return Math.max(a[0].distanceTo(b[b.length - 1]), a[a.length - 1].distanceTo(b[0]));
 }
 
 let laneGroup = null;
 function drawLanes(edgeGroups) {
   if (laneGroup) scene.remove(laneGroup);
   laneGroup = new THREE.Group();
-
-  // One "innermost boundary" candidate per edge group — the side closest
-  // to oncoming traffic, and so the candidate for a shared yellow center
-  // line once paired against the opposing direction's own innermost side.
-  const innerCandidates = [];   // { points, direction }
+  const innerBoundaries = [];
 
   for (const group of edgeGroups) {
     const laneBoundaries = [];
     for (const lane of group.lanes) {
-      const rawPts = lane.shape.map(([x, y]) => toScene(x, y, 0.5));
+      const points = lane.shape.map(([x, y]) => toScene(x, y, 0.5));
+      const rawPts = points.filter((point, i) => i === 0 || point.distanceToSquared(points[i - 1]) > 1e-8);
       if (rawPts.length < 2) continue;
-      const centerPts = extendEnds(rawPts, LANE_EXTEND_M);
-      const linePts = extendEnds(rawPts, LINE_EXTEND_M);
-      const { geom, left, right } = buildLaneSurface(centerPts, lane.width, linePts);
+
+      const geom = buildLaneSurface(extendEnds(rawPts, LANE_EXTEND_M), lane.width);
       laneGroup.add(new THREE.Mesh(geom, laneSurfaceMat));
-      laneBoundaries.push({ left, right });
+      laneBoundaries.push({
+        left: offsetPolyline(rawPts, lane.width / 2),
+        right: offsetPolyline(rawPts, -lane.width / 2),
+      });
     }
     if (laneBoundaries.length === 0) continue;
 
-    // SUMO lane index 0 is the rightmost (outer/curb) lane, increasing
-    // toward the innermost lane next to oncoming traffic — getLanes()
-    // preserves that order, so index 0's "right" is the true outer edge
-    // and the last lane's "left" is the innermost boundary.
+    // SUMO numbers lanes from right to left.
     for (let i = 0; i < laneBoundaries.length - 1; i++) {
       laneGroup.add(markingLine(laneBoundaries[i].left, dividerMat));
     }
     laneGroup.add(markingLine(laneBoundaries[0].right, outerMat));
-    innerCandidates.push({
-      points: laneBoundaries[laneBoundaries.length - 1].left,
-      direction: group.direction,
-    });
+    innerBoundaries.push(laneBoundaries[laneBoundaries.length - 1].left);
   }
 
-  // Pair up forward/reverse innermost boundaries that are actually close
-  // together (the real center of a two-way street) and draw those yellow;
-  // anything left over (a genuinely one-way street's innermost lane) just
-  // keeps the default white outer-edge treatment.
-  const forward = innerCandidates.filter((c) => c.direction === "forward");
-  const reverse = innerCandidates.filter((c) => c.direction === "reverse");
   const paired = new Set();
-  for (const f of forward) {
-    let best = null, bestDist = Infinity;
-    for (const r of reverse) {
-      if (paired.has(r)) continue;
-      const d = boundaryDistance(f.points, r.points);
-      if (d < bestDist) { bestDist = d; best = r; }
+  for (let i = 0; i < innerBoundaries.length; i++) {
+    if (paired.has(i)) continue;
+    const boundary = innerBoundaries[i];
+    let closest = -1;
+    let distance = 1;
+    for (let j = i + 1; j < innerBoundaries.length; j++) {
+      if (paired.has(j)) continue;
+      const candidate = opposingBoundaryDistance(boundary, innerBoundaries[j]);
+      if (candidate < distance) {
+        closest = j;
+        distance = candidate;
+      }
     }
-    if (best && bestDist < 6) {   // within about one lane width -> genuinely adjacent
-      laneGroup.add(markingLine(f.points, centerMat));
-      laneGroup.add(markingLine(best.points, centerMat));
-      paired.add(f);
-      paired.add(best);
+    if (closest === -1) {
+      laneGroup.add(markingLine(boundary, outerMat));
+    } else {
+      // Both boundaries are nearly coincident. Draw the seam once.
+      laneGroup.add(markingLine(boundary, centerMat));
+      paired.add(closest);
     }
-  }
-  for (const c of innerCandidates) {
-    if (!paired.has(c)) laneGroup.add(markingLine(c.points, outerMat));
   }
 
   scene.add(laneGroup);
 }
 
-// Real junction footprints (SUMO's own polygon for the paved intersection
-// area) rendered as their own flat patch — same technique as the building
+// Junction footprints clipped to the rendered lane mouths are drawn as
+// flat patches — same technique as the building
 // roof cap below (ShapeGeometry/earcut handles the non-convex shapes real
 // intersections have). Sits just below the lane surface height so lane
 // polygons' small end-extension safely overlaps on top without the two

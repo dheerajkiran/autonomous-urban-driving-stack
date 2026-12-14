@@ -712,34 +712,48 @@ class SumoBridge(Node):
         ]
 
     @staticmethod
-    def _junction_patch_shape(node, margin_m: float = 2.0, points: int = 10) -> list:
-        """Real junction polygon if one exists, else a small synthetic
-        circle at the node's actual location — every node where two edges
-        meet needs *some* patch shape, real intersection or not.
+    def _junction_patches(node, approaches: list) -> list:
+        """Keep SUMO's curb shape inside the envelope of the rendered lanes."""
+        from shapely.geometry import MultiPoint, Polygon
 
-        The circle's radius is sized to the widest edge actually connected
-        to this node (half its total lane width, plus a margin), not a flat
-        constant — a fixed small radius left a real-world lane-count change
-        (e.g. a road going from 1 to 3 lanes) poking out past the patch as
-        a visible rectangular step, since the patch wasn't wide enough to
-        cover the wider edge in the first place.
-        """
-        real_shape = node.getShape()
-        if real_shape:
-            return [list(p) for p in real_shape]
+        corners = []
+        for edge, at_start in approaches:
+            for lane in edge.getLanes():
+                if not lane.allows("passenger"):
+                    continue
+                shape = lane.getShape(includeJunctions=False)
+                points = shape if at_start else reversed(shape)
+                points = iter(points)
+                endpoint = next(points, None)
+                if endpoint is None:
+                    continue
+                for adjacent in points:
+                    dx, dy = adjacent[0] - endpoint[0], adjacent[1] - endpoint[1]
+                    length = math.hypot(dx, dy)
+                    if length > 1e-6:
+                        half_width = lane.getWidth() / 2
+                        nx, ny = -dy * half_width / length, dx * half_width / length
+                        corners.extend([
+                            (endpoint[0] + nx, endpoint[1] + ny),
+                            (endpoint[0] - nx, endpoint[1] - ny),
+                        ])
+                        break
+        if not corners:
+            return []
 
-        connected = list(node.getIncoming()) + list(node.getOutgoing())
-        half_widths = [
-            sum(lane.getWidth() for lane in edge.getLanes()) / 2.0
-            for edge in connected
-        ]
-        radius = (max(half_widths) if half_widths else 3.0) + margin_m
+        # The narrow overlap closes seams at geometry-only nodes without
+        # adding a circular bulge on either side of the road.
+        envelope = MultiPoint(corners).convex_hull.buffer(0.25)
+        shape = node.getShape()
+        patch = Polygon(shape).buffer(0).intersection(envelope) if len(shape) >= 3 else envelope
+        if patch.is_empty or patch.area < 0.05:
+            patch = envelope
 
-        cx, cy = node.getCoord()
+        polygons = [patch] if patch.geom_type == "Polygon" else list(getattr(patch, "geoms", ()))
         return [
-            [cx + radius * math.cos(2 * math.pi * i / points),
-             cy + radius * math.sin(2 * math.pi * i / points)]
-            for i in range(points)
+            {"shape": [list(point) for point in list(polygon.exterior.coords)[:-1]]}
+            for polygon in polygons
+            if polygon.geom_type == "Polygon" and polygon.area >= 0.05
         ]
 
     def _publish_route_lanes(self, edges: list) -> None:
@@ -783,6 +797,7 @@ class SumoBridge(Node):
                         "shape": [list(p) for p in lane.getShape(includeJunctions=False)],
                     }
                     for lane in edge.getLanes()
+                    if lane.allows("passenger")
                 ],
             }
 
@@ -801,24 +816,14 @@ class SumoBridge(Node):
             direction = "reverse" if edge.getID() in reverse_ids else "forward"
             groups.append(edge_group(edge, direction))
 
-        # Real junction footprints (SUMO's own polygon for the paved
-        # intersection area), one per unique node touched by any edge above.
-        # Not every node is a real intersection, though — netconvert splits
-        # an OSM way into a new edge at *any* shared node, including purely
-        # shape-defining ones used just to trace a gentle curve in an
-        # otherwise "straight" road, and those have no real junction
-        # polygon (getShape() comes back empty). Skipping them left a real
-        # gap at every such point — visually identical to the sharp-turn
-        # tangle this was meant to fix, just triggered by a curve instead
-        # of an intersection. A small synthetic circle at the node's actual
-        # location closes it regardless of why the node exists.
-        junction_nodes = {}
+        approaches_by_node = {}
         for edge in unique_edges:
-            for node in (edge.getFromNode(), edge.getToNode()):
-                junction_nodes[node.getID()] = node
+            approaches_by_node.setdefault(edge.getFromNode(), []).append((edge, True))
+            approaches_by_node.setdefault(edge.getToNode(), []).append((edge, False))
         junctions = [
-            {"shape": self._junction_patch_shape(node)}
-            for node in junction_nodes.values()
+            patch
+            for node, approaches in approaches_by_node.items()
+            for patch in self._junction_patches(node, approaches)
         ]
 
         msg = String()
