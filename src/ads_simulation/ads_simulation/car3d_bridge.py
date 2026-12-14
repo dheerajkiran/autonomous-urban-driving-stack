@@ -42,7 +42,8 @@ from typing import Optional
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import Bool, String
 
 from ads_interfaces.msg import Route, VehicleState
 
@@ -55,6 +56,11 @@ class Car3DBridge(Node):
         self.declare_parameter("ws_port", 8765)
         self._ws_port = self.get_parameter("ws_port").value
 
+        pause_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self._pause_pub = self.create_publisher(Bool, "/simulation/set_paused", 10)
+        self.create_subscription(Bool, "/simulation/paused", self._on_pause_state, pause_qos)
+        self._paused: Optional[bool] = None
+        self._ego_json: Optional[str] = None
         self._ws_clients: set = set()
         self._route_json: Optional[str] = None
         self._lanes_json: Optional[str] = None
@@ -87,6 +93,7 @@ class Car3DBridge(Node):
             return
         ox, oy = msg.waypoints[0].x, msg.waypoints[0].y
         self._origin = (ox, oy)
+        self._ego_json = None
         points = [[wp.x - ox, wp.y - oy] for wp in msg.waypoints]
         self._route_json = json.dumps({"type": "route", "points": points})
 
@@ -116,7 +123,13 @@ class Car3DBridge(Node):
             {"shape": [[x - ox, y - oy] for x, y in j["shape"]]}
             for j in data.get("junctions", [])
         ]
-        self._lanes_json = json.dumps({"type": "lanes", "edges": edges, "junctions": junctions})
+        pavement = [
+            [[[x - ox, y - oy] for x, y in ring] for ring in polygon]
+            for polygon in data.get("pavement", [])
+        ]
+        self._lanes_json = json.dumps({
+            "type": "lanes", "edges": edges, "junctions": junctions, "pavement": pavement,
+        })
 
         if self._loop is not None:
             asyncio.run_coroutine_threadsafe(self._broadcast(self._lanes_json), self._loop)
@@ -143,8 +156,9 @@ class Car3DBridge(Node):
             return
         ox, oy = self._origin
         sidewalks = [
-            [[x - ox, y - oy] for x, y in shape]
-            for shape in data.get("sidewalks", [])
+            [[[x - ox, y - oy] for x, y in ring]
+             for ring in ([polygon] if isinstance(polygon[0][0], (int, float)) else polygon)]
+            for polygon in data.get("sidewalks", []) if polygon and polygon[0]
         ]
         self._sidewalks_json = json.dumps({"type": "sidewalks", "sidewalks": sidewalks})
 
@@ -172,18 +186,23 @@ class Car3DBridge(Node):
         if self._loop is not None:
             asyncio.run_coroutine_threadsafe(self._broadcast(self._traffic_json), self._loop)
 
+    def _on_pause_state(self, msg: Bool) -> None:
+        self._paused = msg.data
+        if self._loop is not None:
+            payload = json.dumps({"type": "pause_state", "paused": self._paused})
+            asyncio.run_coroutine_threadsafe(self._broadcast(payload), self._loop)
+
     def _on_state(self, msg: VehicleState) -> None:
-        if self._loop is None:
-            return
         ox, oy = self._origin
-        payload = json.dumps({
+        self._ego_json = json.dumps({
             "type": "ego",
             "x": msg.x - ox,
             "y": msg.y - oy,
             "heading": msg.heading,
             "speed": msg.speed,
         })
-        asyncio.run_coroutine_threadsafe(self._broadcast(payload), self._loop)
+        if self._loop is not None:
+            asyncio.run_coroutine_threadsafe(self._broadcast(self._ego_json), self._loop)
 
     async def _broadcast(self, payload: str) -> None:
         if not self._ws_clients:
@@ -209,6 +228,10 @@ class Car3DBridge(Node):
             self._ws_clients.add(websocket)
             self.get_logger().info(f"3D viewer connected ({len(self._ws_clients)} total).")
             try:
+                can_pause = websocket.remote_address[0] == "127.0.0.1"
+                await websocket.send(json.dumps({
+                    "type": "pause_controls", "available": can_pause, "paused": self._paused,
+                }))
                 if self._route_json:
                     await websocket.send(self._route_json)
                 if self._lanes_json:
@@ -219,8 +242,11 @@ class Car3DBridge(Node):
                     await websocket.send(self._sidewalks_json)
                 if self._traffic_json:
                     await websocket.send(self._traffic_json)
-                async for _ in websocket:
-                    pass   # no client -> server messages expected
+                if self._ego_json:
+                    await websocket.send(self._ego_json)
+                async for command in websocket:
+                    if can_pause and command in ("pause", "resume"):
+                        self._pause_pub.publish(Bool(data=command == "pause"))
             finally:
                 self._ws_clients.discard(websocket)
                 self.get_logger().info(f"3D viewer disconnected ({len(self._ws_clients)} total).")

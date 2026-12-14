@@ -77,36 +77,10 @@ from typing import Optional
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import String
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import Bool, String
 
 from ads_interfaces.msg import Route, VehicleState, Waypoint
-
-
-def _buffer_polyline(points: list, half_width: float) -> Optional[list]:
-    """Turn a centerline (OSM footway nodes) into a flat ribbon polygon.
-
-    Offsets each vertex perpendicular to its local tangent by half_width on
-    both sides, then closes the loop (left side forward + right side
-    reversed). Approximate at sharp bends — fine for OSM sidewalks, which
-    are near-straight runs alongside a road, not something that needs a
-    proper miter-join buffer algorithm.
-    """
-    n = len(points)
-    if n < 2:
-        return None
-    left, right = [], []
-    for i in range(n):
-        if i == 0:
-            dx, dy = points[1][0] - points[0][0], points[1][1] - points[0][1]
-        elif i == n - 1:
-            dx, dy = points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]
-        else:
-            dx, dy = points[i + 1][0] - points[i - 1][0], points[i + 1][1] - points[i - 1][1]
-        length = math.hypot(dx, dy)
-        nx, ny = (-dy / length, dx / length) if length > 1e-6 else (0.0, 0.0)
-        left.append([points[i][0] + nx * half_width, points[i][1] + ny * half_width])
-        right.append([points[i][0] - nx * half_width, points[i][1] - ny * half_width])
-    return left + right[::-1]
 
 
 class SumoBridge(Node):
@@ -143,6 +117,12 @@ class SumoBridge(Node):
         self._net_path = self._cache_dir / self._net_filename
         self._cfg_path = self._cache_dir / self._cfg_filename
 
+        pause_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self._pause_state_pub = self.create_publisher(Bool, "/simulation/paused", pause_qos)
+        self.create_subscription(Bool, "/simulation/set_paused", self._on_set_paused, 10)
+        self._paused = False
+        self._pause_state_pub.publish(Bool(data=self._paused))
+
         self._status_pub = self.create_publisher(String, "/simulation/status", 10)
         self._state_pub  = self.create_publisher(VehicleState, "/vehicle/state", 10)
         self._route_pub  = self.create_publisher(Route, "/navigation/route", 10)
@@ -164,8 +144,10 @@ class SumoBridge(Node):
         self._sumo_running: bool      = False
         self._traci: Optional[object] = None
         self._net: Optional[object]   = None   # sumolib.net.Net, loaded once SUMO starts
+        self._junction_net = None
         self._all_drivable_edges: Optional[list] = None   # cached once, on net load
         self._pending_goal: Optional[dict] = None
+        self._sidewalk_request = 0
         self._route_counter = 0
         self._ambient_counter = 0
 
@@ -446,10 +428,12 @@ class SumoBridge(Node):
         route_msg.current_waypoint_index = 0
 
         self._route_pub.publish(route_msg)
-        self._publish_route_lanes(edges)
+        self._sidewalk_request += 1
+        pavement = self._publish_route_lanes(edges)
+        self._sidewalks_pub.publish(String(data='{"sidewalks": []}'))
         if spawn:
             self._publish_route_buildings(waypoints)
-            self._publish_route_sidewalks(waypoints)
+            self._publish_route_sidewalks(waypoints, pavement, self._sidewalk_request)
 
     def _publish_route_buildings(self, waypoints: list) -> None:
         """Kick off a background fetch of building footprints near the route.
@@ -526,7 +510,7 @@ class SumoBridge(Node):
         self._buildings_pub.publish(msg)
         self.get_logger().info(f"Fetched {len(buildings)} building footprints near route.")
 
-    def _publish_route_sidewalks(self, waypoints: list) -> None:
+    def _publish_route_sidewalks(self, waypoints: list, pavement, request_id: int) -> None:
         """Kick off a background fetch of sidewalk footpaths near the route.
 
         Same rationale and same padded-bbox/background-thread pattern as
@@ -538,10 +522,88 @@ class SumoBridge(Node):
         pad = self._building_pad_deg
         bbox = (min(lats) - pad, min(lons) - pad, max(lats) + pad, max(lons) + pad)
         threading.Thread(
-            target=self._fetch_and_publish_sidewalks, args=(bbox,), daemon=True
+            target=self._fetch_and_publish_sidewalks, args=(bbox, pavement, request_id), daemon=True
         ).start()
 
-    def _fetch_and_publish_sidewalks(self, bbox: tuple) -> None:
+    def _fetch_and_publish_sidewalks(self, bbox: tuple, pavement, request_id: int) -> None:
+        import xml.etree.ElementTree as ET
+
+        try:
+            root = ET.parse(self._cache_dir / "tempe.osm").getroot()
+        except (OSError, ET.ParseError):
+            root = None
+        if root is None or root.find("./way/tag[@v='footway']") is None:
+            root = self._fetch_sidewalk_xml(bbox)
+        if root is None or request_id != self._sidewalk_request:
+            return
+
+        south, west, north, east = bbox
+        nodes = {}
+        for node in root.findall("node"):
+            try:
+                nodes[node.get("id")] = (float(node.get("lat")), float(node.get("lon")))
+            except (TypeError, ValueError):
+                continue
+
+        from shapely.geometry import LineString
+
+        clearance = pavement.buffer(0.15)
+        half_width = self._sidewalk_width_m / 2.0
+        sidewalks = []
+        for way in root.findall("way"):
+            if not any(
+                tag.get("k") == "highway" and tag.get("v") == "footway"
+                for tag in way.findall("tag")
+            ) or way.find("./tag[@v='crossing']") is not None:
+                continue
+            coordinates = [nodes[nd.get("ref")] for nd in way.findall("nd") if nd.get("ref") in nodes]
+            if len(coordinates) < 2:
+                continue
+            lats, lons = zip(*coordinates)
+            if max(lats) < south or min(lats) > north or max(lons) < west or min(lons) > east:
+                continue
+            centerline = [self._net.convertLonLat2XY(lon, lat) for lat, lon in coordinates]
+            path = LineString(centerline).simplify(0.12)
+            ribbon = path.buffer(half_width, cap_style=2, join_style=1)
+            if any(tag.get("k") == "footway" and tag.get("v") == "sidewalk" for tag in way.findall("tag")):
+                ribbon = self._align_sidewalk(path, ribbon, pavement, half_width)
+            sidewalks.extend(self._polygon_rings(ribbon.difference(clearance)))
+
+        if request_id != self._sidewalk_request:
+            return
+        msg = String()
+        msg.data = json.dumps({"sidewalks": sidewalks})
+        self._sidewalks_pub.publish(msg)
+        self.get_logger().info(f"Fetched {len(sidewalks)} sidewalk segments near route.")
+
+    @staticmethod
+    def _align_sidewalk(path, ribbon, pavement, half_width: float):
+        """Follow the road edge for a sidewalk already tracking that edge."""
+        from statistics import median
+        from shapely.ops import substring
+
+        if path.length < 5:
+            return ribbon
+        samples = [path.interpolate(i / 8, normalized=True) for i in range(9)]
+        setbacks = [pavement.boundary.distance(point) for point in samples]
+        setback = median(setbacks)
+        if not 0.3 <= setback <= 5 or max(setbacks) - min(setbacks) > 0.7:
+            return ribbon
+
+        offset = pavement.buffer(max(setback, half_width + 0.15)).boundary
+        for edge in getattr(offset, "geoms", (offset,)):
+            stations = [edge.project(point) for point in samples]
+            if not (stations == sorted(stations) or stations == sorted(stations, reverse=True)):
+                continue
+            if any(edge.distance(point) > 0.4 for point in samples):
+                continue
+            start, end = stations[0], stations[-1]
+            if not 0.9 * path.length <= abs(end - start) <= 1.1 * path.length:
+                continue
+            return substring(edge, start, end).buffer(half_width, cap_style=2, join_style=1)
+        return ribbon
+
+    def _fetch_sidewalk_xml(self, bbox: tuple):
         south, west, north, east = bbox
         query = (
             "[out:xml][timeout:60];"
@@ -573,41 +635,10 @@ class SumoBridge(Node):
 
         try:
             import xml.etree.ElementTree as ET
-            root = ET.fromstring(response.content)
+            return ET.fromstring(response.content)
         except Exception as exc:
             self.get_logger().warn(f"Failed to parse sidewalk response: {exc}")
             return
-
-        nodes = {}
-        for node in root.findall("node"):
-            try:
-                nodes[node.get("id")] = (float(node.get("lat")), float(node.get("lon")))
-            except (TypeError, ValueError):
-                continue
-
-        half_width = self._sidewalk_width_m / 2.0
-        sidewalks = []
-        for way in root.findall("way"):
-            if not any(
-                tag.get("k") == "highway" and tag.get("v") == "footway"
-                for tag in way.findall("tag")
-            ):
-                continue
-            centerline = []
-            for nd in way.findall("nd"):
-                latlon = nodes.get(nd.get("ref"))
-                if latlon is None:
-                    continue
-                x, y = self._net.convertLonLat2XY(latlon[1], latlon[0])
-                centerline.append((x, y))
-            ribbon = _buffer_polyline(centerline, half_width)
-            if ribbon is not None:
-                sidewalks.append(ribbon)
-
-        msg = String()
-        msg.data = json.dumps({"sidewalks": sidewalks})
-        self._sidewalks_pub.publish(msg)
-        self.get_logger().info(f"Fetched {len(sidewalks)} sidewalk segments near route.")
 
     def _reverse_edges(self, edges: list) -> list:
         """Look up each edge's paired opposite-direction edge, in order.
@@ -652,7 +683,7 @@ class SumoBridge(Node):
         3D viewer, running on software-rendered WebGL, can afford at a
         target count in the hundreds.
         """
-        if not self._sumo_running or not self._all_drivable_edges:
+        if self._paused or not self._sumo_running or not self._all_drivable_edges:
             return
 
         current = sum(
@@ -711,13 +742,13 @@ class SumoBridge(Node):
             if any(xmin <= x <= xmax and ymin <= y <= ymax for x, y in e.getShape())
         ]
 
-    @staticmethod
-    def _junction_patches(node, approaches: list) -> list:
+    def _junction_patches(self, node, approaches: list) -> list:
         """Keep SUMO's curb shape inside the envelope of the rendered lanes."""
-        from shapely.geometry import MultiPoint, Polygon
+        from shapely.geometry import LineString, MultiPoint, Polygon
 
-        corners = []
+        corners_by_edge = {}
         for edge, at_start in approaches:
+            corners = corners_by_edge.setdefault(edge, [])
             for lane in edge.getLanes():
                 if not lane.allows("passenger"):
                     continue
@@ -738,8 +769,37 @@ class SumoBridge(Node):
                             (endpoint[0] - nx, endpoint[1] - ny),
                         ])
                         break
+        corners = [point for mouth in corners_by_edge.values() for point in mouth]
         if not corners:
             return []
+
+        # Pedestrian-only branches can split an otherwise continuous street.
+        # Join matching through carriageways at their lane mouths so the
+        # intersection polygon cannot flare into the footpath approach.
+        neighbors = {
+            edge.getFromNode() if edge.getToNode() == node else edge.getToNode()
+            for edge in node.getIncoming() + node.getOutgoing()
+            if edge.getFunction() != "internal" and edge.allows("passenger")
+        }
+        incoming = [edge for edge, at_start in approaches if not at_start]
+        outgoing = [edge for edge, at_start in approaches if at_start]
+        if len(neighbors) == 2 and incoming and len(incoming) == len(outgoing):
+            through = [
+                (edge, departure)
+                for edge in incoming
+                for departure in outgoing
+                if any(c.getDirection() == "s" and c.allows("passenger")
+                       for c in edge.getConnections(departure))
+            ]
+            def widths(edge):
+                return [lane.getWidth() for lane in edge.getLanes() if lane.allows("passenger")]
+            if (len(through) == len(incoming)
+                    and len({departure for _, departure in through}) == len(outgoing)
+                    and all(widths(a) == widths(b) and a.getName() == b.getName() for a, b in through)):
+                joins = [MultiPoint(corners_by_edge[a] + corners_by_edge[b]).convex_hull for a, b in through]
+                if all(join.geom_type == "Polygon" for join in joins):
+                    return [{"shape": [list(point) for point in list(join.exterior.coords)[:-1]]}
+                            for join in joins]
 
         # The narrow overlap closes seams at geometry-only nodes without
         # adding a circular bulge on either side of the road.
@@ -749,14 +809,65 @@ class SumoBridge(Node):
         if patch.is_empty or patch.area < 0.05:
             patch = envelope
 
-        polygons = [patch] if patch.geom_type == "Polygon" else list(getattr(patch, "geoms", ()))
+        # A skewed lane transition can curve outside the clipped curb
+        # polygon. Cover its actual through-lanes without filling the
+        # space between carriageways or drawing across turn-only lanes.
+        patches = [patch]
+        departures = {edge for edge, at_start in approaches if at_start}
+        for edge, at_start in approaches:
+            if at_start:
+                continue
+            for outgoing, connections in edge.getOutgoing().items():
+                if outgoing not in departures:
+                    continue
+                for connection in connections:
+                    if connection.getDirection() != "s" or not connection.allows("passenger"):
+                        continue
+                    via_id = connection.getViaLaneID()
+                    if not via_id:
+                        continue
+                    lane = self._junction_net.getLane(via_id)
+                    coordinates = lane.getShape()
+                    if len(coordinates) < 2:
+                        continue
+                    ribbon = LineString(coordinates).buffer(lane.getWidth() / 2, cap_style=2)
+                    if ribbon.difference(patch).area >= 0.05:
+                        patches.append(ribbon)
+
         return [
             {"shape": [list(point) for point in list(polygon.exterior.coords)[:-1]]}
+            for geometry in patches
+            for polygon in getattr(geometry, "geoms", (geometry,))
+            if polygon.geom_type == "Polygon" and polygon.area >= 0.05
+        ]
+
+    @staticmethod
+    def _polygon_rings(geometry) -> list:
+        polygons = getattr(geometry, "geoms", (geometry,))
+        return [
+            [list(polygon.exterior.coords), *(list(hole.coords) for hole in polygon.interiors)]
             for polygon in polygons
             if polygon.geom_type == "Polygon" and polygon.area >= 0.05
         ]
 
-    def _publish_route_lanes(self, edges: list) -> None:
+    @staticmethod
+    def _road_footprint(groups: list, junctions: list):
+        from shapely.geometry import LineString, Polygon
+        from shapely.ops import unary_union
+
+        ribbons = [
+            LineString(lane["shape"]).buffer(lane["width"] / 2, cap_style=2, join_style=3)
+            for group in groups
+            for lane in group["lanes"]
+            if len(lane["shape"]) >= 2
+        ]
+        junction_patches = [Polygon(junction["shape"]) for junction in junctions]
+        pavement = unary_union(ribbons + junction_patches)
+        # Close sub-meter seams between lane ribbons and patches without
+        # bridging the gaps between separated carriageways.
+        return pavement.buffer(0.2).buffer(-0.2).simplify(0.03, preserve_topology=True)
+
+    def _publish_route_lanes(self, edges: list):
         """Publish per-lane geometry for car3d_bridge — not just the ego's
         own route, but every drivable edge in the surrounding area, the
         same way _publish_route_buildings shows nearby buildings rather
@@ -816,8 +927,12 @@ class SumoBridge(Node):
             direction = "reverse" if edge.getID() in reverse_ids else "forward"
             groups.append(edge_group(edge, direction))
 
+        if self._junction_net is None:
+            import sumolib
+            self._junction_net = sumolib.net.readNet(str(self._net_path), withInternal=True)
         approaches_by_node = {}
-        for edge in unique_edges:
+        for road_edge in unique_edges:
+            edge = self._junction_net.getEdge(road_edge.getID())
             approaches_by_node.setdefault(edge.getFromNode(), []).append((edge, True))
             approaches_by_node.setdefault(edge.getToNode(), []).append((edge, False))
         junctions = [
@@ -827,11 +942,15 @@ class SumoBridge(Node):
         ]
 
         msg = String()
-        msg.data = json.dumps({"edges": groups, "junctions": junctions})
+        pavement = self._road_footprint(groups, junctions)
+        msg.data = json.dumps({
+            "edges": groups, "junctions": junctions, "pavement": self._polygon_rings(pavement),
+        })
         self._lanes_pub.publish(msg)
         self.get_logger().info(
             f"Road context published — {len(groups)} edges, {len(junctions)} junctions."
         )
+        return pavement
 
     def _stop_sumo(self) -> None:
         if self._sumo_running and self._traci is not None:
@@ -842,8 +961,12 @@ class SumoBridge(Node):
             self._sumo_running = False
             self.get_logger().info("SUMO stopped.")
 
+    def _on_set_paused(self, msg: Bool) -> None:
+        self._paused = msg.data
+        self._pause_state_pub.publish(Bool(data=self._paused))
+
     def _tick(self) -> None:
-        if not self._sumo_running:
+        if self._paused or not self._sumo_running:
             return
         try:
             self._traci.simulationStep()
