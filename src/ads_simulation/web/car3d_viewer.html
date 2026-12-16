@@ -222,7 +222,7 @@ const laneSurfaceMat = new THREE.MeshStandardMaterial({ color: 0x33383f, side: T
 const dividerMat  = new THREE.LineDashedMaterial({ color: 0xdfe8ff, dashSize: 2, gapSize: 1.5 });
 const outerMat    = new THREE.LineBasicMaterial({ color: 0xdfe8ff });
 const roadEdgeMat = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide });
-const centerMat   = new THREE.LineBasicMaterial({ color: 0xe0c34a });
+const centerMat   = new THREE.MeshBasicMaterial({ color: 0xffcc19, side: THREE.DoubleSide });
 
 function markingLine(points, material) {
   const raised = points.map((p) => new THREE.Vector3(p.x, p.y + 0.02, p.z));
@@ -232,10 +232,54 @@ function markingLine(points, material) {
   return line;
 }
 
-// Opposing sides of the same pavement meet in reverse order. Check both
-// ends so a nearby crossing, merge, or separate carriageway stays white.
-function opposingBoundaryDistance(a, b) {
-  return Math.max(a[0].distanceTo(b[b.length - 1]), a[a.length - 1].distanceTo(b[0]));
+// Opposing carriageways can be split at different side streets. Match
+// only the shared span of nearly parallel, oppositely directed segments.
+function drawCenterLines(boundaries, group) {
+  const tolerance = 0.55; // metres between the two inner pavement edges
+  const segments = [];
+  for (const path of boundaries) {
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1], b = path[i];
+      const dir = b.clone().sub(a);
+      const length = dir.length();
+      if (length < 0.001) continue;
+      segments.push({path, a, b, dir: dir.normalize(), length,
+        minX: Math.min(a.x, b.x), maxX: Math.max(a.x, b.x),
+        minZ: Math.min(a.z, b.z), maxZ: Math.max(a.z, b.z)});
+    }
+  }
+  segments.sort((a, b) => a.minX - b.minX);
+  const matched = new Set();
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i];
+    for (let j = i + 1; j < segments.length; j++) {
+      const t = segments[j];
+      if (t.minX > s.maxX + tolerance) break;
+      if (s.path === t.path || t.minZ > s.maxZ + tolerance ||
+          s.minZ > t.maxZ + tolerance || s.dir.dot(t.dir) > -0.985) continue;
+      const start = t.b.clone().sub(s.a).dot(s.dir);
+      const end = t.a.clone().sub(s.a).dot(s.dir);
+      const lo = Math.max(0, start), hi = Math.min(s.length, end);
+      if (hi - lo < 0.01) continue;
+      const seam = [];
+      for (const d of [lo, hi]) {
+        const p = s.a.clone().addScaledVector(s.dir, d);
+        const q = t.b.clone().lerp(t.a, (d - start) / (end - start));
+        if (p.distanceTo(q) > tolerance) break;
+        const mid = p.lerp(q, 0.5);
+        mid.y += 0.04;
+        seam.push(mid);
+      }
+      if (seam.length !== 2) continue;
+      matched.add(s.path);
+      matched.add(t.path);
+      for (const offset of [-0.15, 0.15]) {
+        const stripe = buildLaneSurface(offsetPolyline(seam, offset), 0.15);
+        group.add(new THREE.Mesh(stripe, centerMat));
+      }
+    }
+  }
+  return matched;
 }
 
 let laneGroup = null;
@@ -278,26 +322,10 @@ function drawLanes(edgeGroups, pavement, turns = []) {
     innerBoundaries.push(laneBoundaries[laneBoundaries.length - 1].left);
   }
 
-  const paired = new Set();
-  for (let i = 0; i < innerBoundaries.length; i++) {
-    if (paired.has(i)) continue;
-    const boundary = innerBoundaries[i];
-    let closest = -1;
-    let distance = 1;
-    for (let j = i + 1; j < innerBoundaries.length; j++) {
-      if (paired.has(j)) continue;
-      const candidate = opposingBoundaryDistance(boundary, innerBoundaries[j]);
-      if (candidate < distance) {
-        closest = j;
-        distance = candidate;
-      }
-    }
-    if (closest === -1) {
-      if (!hasPavement) laneGroup.add(markingLine(boundary, outerMat));
-    } else {
-      // Both boundaries are nearly coincident. Draw the seam once.
-      laneGroup.add(markingLine(boundary, centerMat));
-      paired.add(closest);
+  const paired = drawCenterLines(innerBoundaries, laneGroup);
+  if (!hasPavement) {
+    for (const boundary of innerBoundaries) {
+      if (!paired.has(boundary)) laneGroup.add(markingLine(boundary, outerMat));
     }
   }
 
@@ -415,14 +443,19 @@ function buildBuildingRoof(footprintPts, height) {
 }
 
 let buildingGroup = null;
-function drawBuildings(buildings) {
+function drawBuildings(buildings, profiles = []) {
   if (buildingGroup) scene.remove(buildingGroup);
   buildingGroup = new THREE.Group();
-  for (const shape of buildings) {
+  for (const [index, shape] of buildings.entries()) {
     const footprintPts = shape.map(([x, y]) => toScene(x, y, 0));
     if (footprintPts.length < 3) continue;
-    const height = buildingHeight(footprintPts);
-    buildingGroup.add(new THREE.Mesh(buildBuildingWalls(footprintPts, height), buildingMat));
+    const profile = profiles[index] || {};
+    const base = profile.base || 0;
+    const height = profile.top || base + buildingHeight(footprintPts);
+    if (profile.roofOnly) continue; // Older bridges may still send canopies.
+    const walls = buildBuildingWalls(footprintPts, height - base);
+    walls.translate(0, base, 0);
+    buildingGroup.add(new THREE.Mesh(walls, buildingMat));
     buildingGroup.add(new THREE.Mesh(buildBuildingRoof(footprintPts, height), buildingMat));
   }
   scene.add(buildingGroup);
@@ -570,7 +603,7 @@ function connect() {
     } else if (msg.type === "sidewalks") {
       drawSidewalks(msg.sidewalks);
     } else if (msg.type === "buildings") {
-      drawBuildings(msg.buildings);
+      drawBuildings(msg.buildings, msg.profiles);
     } else if (msg.type === "ego") {
       car.visible = true;
       egoSeen = true;

@@ -438,15 +438,8 @@ class SumoBridge(Node):
     def _publish_route_buildings(self, waypoints: list) -> None:
         """Kick off a background fetch of building footprints near the route.
 
-        Routes are picked interactively, so there's no way to know ahead of
-        time which part of Tempe needs buildings — this fetches live from
-        Overpass, scoped to a padded box around the route's own lat/lon
-        (already computed for the waypoints), rather than pre-downloading
-        every building in the city. Runs in a background thread: a live
-        HTTP round-trip done inline in this callback would stall ego
-        spawning for however long the request takes — the same class of
-        bug fixed earlier by not blocking on synchronous network/IO work
-        inside a ROS2 subscription callback.
+        Read cached OSM footprints first and use Overpass for uncovered
+        routes. Keep both XML parsing and HTTP off the simulation thread.
         """
         lats = [wp.latitude for wp in waypoints]
         lons = [wp.longitude for wp in waypoints]
@@ -458,6 +451,19 @@ class SumoBridge(Node):
 
     def _fetch_and_publish_buildings(self, bbox: tuple) -> None:
         south, west, north, east = bbox
+        import xml.etree.ElementTree as ET
+
+        osm = self._net_path.with_suffix("").with_suffix(".osm")
+        if osm.is_file():
+            try:
+                buildings = self._building_shapes(ET.parse(osm).getroot(), bbox)
+            except (ET.ParseError, OSError) as exc:
+                self.get_logger().warn(f"Cannot read {osm}: {exc}")
+            else:
+                if buildings:
+                    self._send_buildings(buildings)
+                    return
+
         query = (
             "[out:xml][timeout:60];"
             f'way["building"]({south},{west},{north},{east});'
@@ -484,6 +490,10 @@ class SumoBridge(Node):
             self.get_logger().warn(f"Failed to parse building response: {exc}")
             return
 
+        self._send_buildings(self._building_shapes(root, bbox))
+
+    def _building_shapes(self, root, bbox):
+        south, west, north, east = bbox
         nodes = {}
         for node in root.findall("node"):
             try:
@@ -493,22 +503,45 @@ class SumoBridge(Node):
 
         buildings = []
         for way in root.findall("way"):
-            if not any(tag.get("k") == "building" for tag in way.findall("tag")):
+            tags = {tag.get("k"): tag.get("v") for tag in way.findall("tag")}
+            kind = tags.get("building")
+            if not kind or kind in {"no", "roof", "canopy", "carport", "shelter"}:
                 continue
-            shape = []
-            for nd in way.findall("nd"):
-                latlon = nodes.get(nd.get("ref"))
-                if latlon is None:
-                    continue
-                x, y = self._net.convertLonLat2XY(latlon[1], latlon[0])
-                shape.append([x, y])
-            if len(shape) >= 3:
-                buildings.append(shape)
+            points = [nodes.get(nd.get("ref")) for nd in way.findall("nd")]
+            if len(points) < 3 or None in points:
+                continue
+            lats, lons = zip(*points)
+            if max(lats) < south or min(lats) > north or max(lons) < west or min(lons) > east:
+                continue
+            shape = [self._net.convertLonLat2XY(lon, lat) for lat, lon in points]
+            buildings.append((shape, self._building_profile(tags)))
+        return buildings
 
+    @staticmethod
+    def _building_profile(tags):
+        def metres(key):
+            try:
+                value = float(tags.get(key, "").strip().removesuffix("m"))
+            except ValueError:
+                return 0.0
+            return value if math.isfinite(value) and value > 0 else 0.0
+
+        # OSM height is measured from ground. Estimate 3 m per skipped level.
+        base = metres("min_height") or 3 * metres("building:min_level")
+        top = metres("height")
+        kind = tags["building"]
+        if kind == "bridge" and not base:
+            base = 5.0
+        return {"base": base, "top": top if top > base else None}
+
+    def _send_buildings(self, buildings):
         msg = String()
-        msg.data = json.dumps({"buildings": buildings})
+        msg.data = json.dumps({
+            "buildings": [shape for shape, _ in buildings],
+            "profiles": [profile for _, profile in buildings],
+        })
         self._buildings_pub.publish(msg)
-        self.get_logger().info(f"Fetched {len(buildings)} building footprints near route.")
+        self.get_logger().info(f"Published {len(buildings)} building footprints near route.")
 
     def _publish_route_sidewalks(self, waypoints: list, pavement, request_id: int) -> None:
         """Kick off a background fetch of sidewalk footpaths near the route.

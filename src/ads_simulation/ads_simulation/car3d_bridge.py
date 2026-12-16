@@ -150,7 +150,10 @@ class Car3DBridge(Node):
             [[x - ox, y - oy] for x, y in shape]
             for shape in data.get("buildings", [])
         ]
-        self._buildings_json = json.dumps({"type": "buildings", "buildings": buildings})
+        self._buildings_json = json.dumps({
+            "type": "buildings", "buildings": buildings,
+            "profiles": data.get("profiles", []),
+        })
 
         if self._loop is not None:
             asyncio.run_coroutine_threadsafe(self._broadcast(self._buildings_json), self._loop)
