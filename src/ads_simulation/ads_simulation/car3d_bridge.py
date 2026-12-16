@@ -74,6 +74,8 @@ class Car3DBridge(Node):
         # Tempe the route happens to be.
         self._origin = (0.0, 0.0)
         self._pending_scene = {}
+        self._signals_json = None
+        self.create_subscription(String, "/simulation/traffic_lights", self._on_signals, retained_qos)
 
         self.create_subscription(Route, "/navigation/route", self._on_route, retained_qos)
         self.create_subscription(VehicleState, "/vehicle/state", self._on_state, 10)
@@ -120,8 +122,10 @@ class Car3DBridge(Node):
         edges = [
             {
                 "direction": edge["direction"],
+                "signal_distance": edge.get("signal_distance", 0),
                 "lanes": [
-                    {"width": lane["width"], "shape": [[x - ox, y - oy] for x, y in lane["shape"]]}
+                    {"width": lane["width"], "signals": lane.get("signals", []),
+                     "shape": [[x - ox, y - oy] for x, y in lane["shape"]]}
                     for lane in edge["lanes"]
                 ],
             }
@@ -209,6 +213,15 @@ class Car3DBridge(Node):
         if self._loop is not None:
             asyncio.run_coroutine_threadsafe(self._broadcast(self._traffic_json), self._loop)
 
+    def _on_signals(self, msg: String) -> None:
+        try:
+            states = json.loads(msg.data)
+        except json.JSONDecodeError:
+            return
+        self._signals_json = json.dumps({"type": "signals", "states": states})
+        if self._loop is not None:
+            asyncio.run_coroutine_threadsafe(self._broadcast(self._signals_json), self._loop)
+
     def _on_pause_state(self, msg: Bool) -> None:
         self._paused = msg.data
         if self._loop is not None:
@@ -263,6 +276,8 @@ class Car3DBridge(Node):
                     await websocket.send(self._buildings_json)
                 if self._sidewalks_json:
                     await websocket.send(self._sidewalks_json)
+                if self._signals_json:
+                    await websocket.send(self._signals_json)
                 if self._traffic_json:
                     await websocket.send(self._traffic_json)
                 if self._ego_json:

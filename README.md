@@ -161,6 +161,12 @@ Then open `src/ads_simulation/web/car3d_viewer.html` directly in a browser (work
 
 ---
 
+### Traffic lights
+
+At signalized junctions with passenger left turns, opposite approaches serve through and right traffic together for 21 seconds, then left turns together for 8 seconds. Each green ends with 3 seconds of yellow and 1 second of all-red clearance. Other movements such as streetcars use separate stages. The ego vehicle and background traffic use SUMO’s default red-light braking and junction priority rules. The 3D viewer draws white stop bars at controlled lane ends and overhead signal heads for each controlled movement. Circular lamps indicate through traffic. Arrows indicate left and right turns. Ego and background routes exclude U-turns at intersections while retaining dead-end exits. Both permissive and protected greens appear green. SUMO handles yielding.
+
+The bridge sends lane connections as `[controller ID, link index, direction]` on `/navigation/route_lanes`. The retained `/simulation/traffic_lights` topic carries the latest controller state strings whenever a phase changes. The viewer uses each link index to select its lamp state. Pausing SUMO freezes the signals along with the vehicles. Stop bars stay at the incoming lane ends. Overhead heads face drivers from the far side of each junction, estimated from the exit lanes.
+
 ## Engineering Notes
 
 The SUMO network is built from a direct Overpass API fetch rather than `osmnx`'s own OSM-XML export — `osmnx.save_graph_xml()` reconstructs a synthetic OSM file that doesn't reliably preserve node IDs shared between ways at intersections, which `netconvert` needs to build real junction connectivity. Feeding it osmnx-reconstructed XML fragmented the network into thousands of disconnected islands; fetching genuine Overpass XML for the same area fixed it.

@@ -282,10 +282,139 @@ function drawCenterLines(boundaries, group) {
   return matched;
 }
 
+// Signal heads share geometry and a small set of face textures. SUMO's
+// link index identifies a movement, even when several share one lane.
+const signalBox = new THREE.BoxGeometry(1, 1, 1);
+const signalFace = new THREE.PlaneGeometry(0.61, 1.66);
+const signalSteel = new THREE.MeshStandardMaterial({color: 0x788594});
+const signalCase = new THREE.MeshStandardMaterial({color: 0x171c23});
+const signalMaterials = new Map();
+let signalHeads = [];
+let signalStates = {};
+
+function lampMaterial(direction, state) {
+  const key = direction + state;
+  if (signalMaterials.has(key)) return signalMaterials.get(key);
+  const canvas = document.createElement("canvas");
+  canvas.width = 128;
+  canvas.height = 352;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#10141a";
+  ctx.fillRect(0, 0, 128, 352);
+  ctx.strokeStyle = "#efb534";
+  ctx.lineWidth = 6;
+  ctx.strokeRect(3, 3, 122, 346);
+  const lights = [
+    [state === "r" || state === "u", "#ff3636"],
+    [state === "y" || state === "u", "#ffca18"],
+    [state === "g", "#20ff99"],
+  ];
+  lights.forEach(([lit, color], i) => {
+    ctx.save();
+    ctx.translate(64, 69 + i * 107);
+    ctx.fillStyle = "#29313b";
+    ctx.beginPath();
+    ctx.arc(0, 0, 46, 0, 2 * Math.PI);
+    ctx.fill();
+    if (lit) {
+      ctx.fillStyle = ctx.strokeStyle = ctx.shadowColor = color;
+      ctx.shadowBlur = 12;
+      if (direction === "s") {
+        ctx.beginPath();
+        ctx.arc(0, 0, 41, 0, 2 * Math.PI);
+        ctx.fill();
+      } else {
+        ctx.lineWidth = 13;
+        ctx.lineJoin = "round";
+        ctx.beginPath();
+        if (direction === "l") ctx.scale(-1, 1);
+        ctx.moveTo(-34, 0);
+        ctx.lineTo(32, 0);
+        ctx.moveTo(5, -26);
+        ctx.lineTo(32, 0);
+        ctx.lineTo(5, 26);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  });
+  const material = new THREE.MeshBasicMaterial({map: new THREE.CanvasTexture(canvas)});
+  signalMaterials.set(key, material);
+  return material;
+}
+
+function updateSignals(states) {
+  signalStates = states;
+  for (const {face, link} of signalHeads) {
+    const [id, index, direction] = link;
+    const state = (states[id]?.[index] || "o").toLowerCase();
+    face.material = lampMaterial(direction.toLowerCase(), state);
+  }
+}
+
+function signalPart(parent, material, x, y, z, width, height, depth) {
+  const mesh = new THREE.Mesh(signalBox, material);
+  mesh.position.set(x, y, z);
+  mesh.scale.set(width, height, depth);
+  parent.add(mesh);
+}
+
+function drawApproachSignals(lanes, distance) {
+  const active = lanes.filter(lane => lane.signals?.length && lane.shape.length >= 2);
+  if (!active.length) return;
+  // Local +Z faces the driver, +X points toward the right curb.
+  const anchors = [];
+  for (const lane of active) {
+    const end = lane.shape[lane.shape.length - 1];
+    const prev = lane.shape[lane.shape.length - 2];
+    const dx = end[0] - prev[0], dy = end[1] - prev[1];
+    if (Math.hypot(dx, dy) < 0.001) continue;
+    const frame = new THREE.Group();
+    frame.position.copy(toScene(end[0], end[1], ROAD_HEIGHT));
+    frame.rotation.y = Math.atan2(-dx, dy);
+    laneGroup.add(frame);
+    signalPart(frame, roadEdgeMat, 0, 0.036, 0.26, lane.width, 0.02, 0.42);
+    // The bar remains at the incoming lane end. The mast faces it from
+    // the far side, using the projected depth of the SUMO intersection.
+    const links = lane.signals.filter(link => link[2].toLowerCase() !== "t").sort((a, b) =>
+      "lsr".indexOf(a[2].toLowerCase()) - "lsr".indexOf(b[2].toLowerCase()));
+    const spacing = Math.min(0.73, lane.width / links.length);
+    const width = Math.min(1, spacing / 0.68);
+    links.forEach((link, i) => {
+      const x = (i - (links.length - 1) / 2) * spacing;
+      signalPart(frame, signalCase, x, 6, -distance, 0.66 * width, 1.72, 0.34);
+      const face = new THREE.Mesh(signalFace, signalCase);
+      face.position.set(x, 6, 0.18 - distance);
+      face.scale.x = width;
+      frame.add(face);
+      signalHeads.push({link, face});
+    });
+    anchors.push(new THREE.Vector3(0, 6.85, -distance).applyQuaternion(frame.quaternion).add(frame.position));
+  }
+  if (!anchors.length) return;
+  // SUMO orders lanes from the right curb inward. Follow staggered stops.
+  const right = active[0];
+  const end = right.shape[right.shape.length - 1];
+  const prev = right.shape[right.shape.length - 2];
+  const outward = new THREE.Vector3(end[1] - prev[1], 0, end[0] - prev[0]).normalize();
+  const pole = anchors[0].clone().addScaledVector(outward, right.width / 2 + 0.55);
+  signalPart(laneGroup, signalSteel, pole.x, ROAD_HEIGHT + 3.45, pole.z, 0.18, 6.9, 0.18);
+  let from = pole;
+  for (const to of anchors) {
+    const beam = new THREE.Mesh(signalBox, signalSteel);
+    beam.position.lerpVectors(from, to, 0.5);
+    beam.scale.set(0.15, 0.15, from.distanceTo(to) + 0.1);
+    beam.lookAt(to);
+    laneGroup.add(beam);
+    from = to;
+  }
+}
+
 let laneGroup = null;
 function drawLanes(edgeGroups, pavement, turns = []) {
   if (laneGroup) scene.remove(laneGroup);
   laneGroup = new THREE.Group();
+  signalHeads = [];
   const innerBoundaries = [];
   const hasPavement = pavement.length > 0;
   for (const polygon of pavement) {
@@ -297,6 +426,7 @@ function drawLanes(edgeGroups, pavement, turns = []) {
   }
 
   for (const group of edgeGroups) {
+    drawApproachSignals(group.lanes, group.signal_distance || 0);
     const laneBoundaries = [];
     for (const lane of group.lanes) {
       const points = lane.shape.map(([x, y]) => toScene(x, y, ROAD_HEIGHT));
@@ -345,6 +475,7 @@ function drawLanes(edgeGroups, pavement, turns = []) {
     }
   }
 
+  updateSignals(signalStates);
   scene.add(laneGroup);
 }
 
@@ -462,10 +593,18 @@ function drawBuildings(buildings, profiles = []) {
 }
 
 // Simple car proxy: body + cabin, nose along +X (rotated to match heading).
+const CAR_LENGTH = 4.2;
+// TraCI reports the front bumper. Keep it behind the stop bar when stopped.
+function placeCar(mesh, x, y, heading) {
+  mesh.position.copy(toScene(x - CAR_LENGTH / 2 * Math.cos(heading),
+                             y - CAR_LENGTH / 2 * Math.sin(heading), ROAD_HEIGHT));
+  mesh.rotation.y = heading;
+}
+
 function makeCar(bodyColor, emissiveColor) {
   const group = new THREE.Group();
   const body = new THREE.Mesh(
-    new THREE.BoxGeometry(4.2, 1.2, 1.9),
+    new THREE.BoxGeometry(CAR_LENGTH, 1.2, 1.9),
     new THREE.MeshStandardMaterial({ color: bodyColor, emissive: emissiveColor })
   );
   body.position.y = 0.7;
@@ -531,7 +670,8 @@ function animate() {
     const behindX = -Math.cos(egoHeading) * groundDist;
     const behindZ =  Math.sin(egoHeading) * groundDist;
     camera.position.set(followPoint.x + behindX, followPoint.y + height, followPoint.z + behindZ);
-    camera.lookAt(followPoint.x, followPoint.y + 1.2, followPoint.z);
+    // Keep the overhead lights in frame even when stopped at the line.
+    camera.lookAt(followPoint.x, followPoint.y + 2.5, followPoint.z);
   } else {
     controls.target.lerp(followPoint, 0.2);
     controls.update();
@@ -596,6 +736,8 @@ function connect() {
       car.visible = false;
       for (const mesh of trafficCars.values()) scene.remove(mesh);
       trafficCars.clear();
+    } else if (msg.type === "signals") {
+      updateSignals(msg.states);
     } else if (msg.type === "lanes") {
       const pavement = msg.pavement || [];
       drawLanes(msg.edges, pavement, msg.turns || []);
@@ -607,14 +749,7 @@ function connect() {
     } else if (msg.type === "ego") {
       car.visible = true;
       egoSeen = true;
-      car.position.copy(toScene(msg.x, msg.y, 0.5));   // sit on top of the lane surface
-      // SUMO heading: 0 = east, CCW positive, nose along local +X. Working
-      // through Three.js's Y-rotation matrix against toScene's z-negation
-      // shows the *unnegated* heading is what lines the nose up with the
-      // car's actual direction of travel — negating it (as this used to)
-      // mirrors the nose direction for any heading off due east/west,
-      // which reads as the car spinning the wrong way through a turn.
-      car.rotation.y = msg.heading;
+      placeCar(car, msg.x, msg.y, msg.heading);
       egoHeading = msg.heading;
       document.getElementById("speed").textContent = (msg.speed * 3.6).toFixed(1) + " km/h";
       document.getElementById("pos").textContent = `x: ${msg.x.toFixed(1)}, y: ${msg.y.toFixed(1)}`;
@@ -628,8 +763,7 @@ function connect() {
           trafficCars.set(v.id, mesh);
           scene.add(mesh);
         }
-        mesh.position.copy(toScene(v.x, v.y, 0.5));
-        mesh.rotation.y = v.heading;
+        placeCar(mesh, v.x, v.y, v.heading);
       }
       // Drop cars for ids no longer present — that vehicle finished its
       // route and exited the network.

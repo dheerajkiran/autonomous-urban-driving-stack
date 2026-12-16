@@ -73,6 +73,8 @@ import math
 import random
 import threading
 from pathlib import Path
+
+from ads_simulation.traffic_lights import far_side_distance, restrict_turnarounds, signal_phases
 from typing import Optional
 
 import rclpy
@@ -130,6 +132,7 @@ class SumoBridge(Node):
         self._lanes_pub  = self.create_publisher(String, "/navigation/route_lanes", retained_qos)
         self._buildings_pub = self.create_publisher(String, "/navigation/route_buildings", retained_qos)
         self._sidewalks_pub = self.create_publisher(String, "/navigation/route_sidewalks", retained_qos)
+        self._signals_pub = self.create_publisher(String, "/simulation/traffic_lights", retained_qos)
         self._traffic_pub   = self.create_publisher(String, "/navigation/traffic_vehicles", 10)
 
         self._map_status_sub = self.create_subscription(
@@ -242,7 +245,6 @@ class SumoBridge(Node):
         sumo_cmd = base_args + [
             "--no-step-log", "--no-warnings", "--start",
             "--ignore-route-errors",
-            "--tls.all-off",
             f"--step-length={self._step_length}",
             "--time-to-teleport=-1",
         ]
@@ -251,6 +253,12 @@ class SumoBridge(Node):
 
         try:
             traci.start(sumo_cmd)
+            # Batch all signal changes into the simulation step response.
+            self._last_signals = None
+            for controller in traci.trafficlight.getIDList():
+                traci.trafficlight.subscribe(
+                    controller, [traci.constants.TL_RED_YELLOW_GREEN_STATE]
+                )
             self._sumo_running = True
             self._publish_status("RUNNING")
             self.get_logger().info(
@@ -260,7 +268,8 @@ class SumoBridge(Node):
             # doesn't stall behind a multi-second XML parse — sumolib.net.readNet()
             # on a network this size blocks the whole single-threaded executor,
             # including the mission_confirm subscription, if deferred to first use.
-            self._load_net()
+            if self._load_net():
+                self._install_signal_programs()
             if self._pending_goal is not None:
                 self._preview_route(self._pending_goal)
         except Exception as exc:
@@ -293,6 +302,7 @@ class SumoBridge(Node):
                 e for e in self._net.getEdges()
                 if e.allows("passenger") and not e.getID().startswith(":")
             ]
+            restrict_turnarounds(self._all_drivable_edges)
             return True
         except Exception as exc:
             self.get_logger().error(f"Failed to load SUMO network for routing: {exc}")
@@ -367,7 +377,6 @@ class SumoBridge(Node):
             route_id = f"ego_route_{self._route_counter}"
             self._traci.route.add(route_id, edge_ids)
             self._traci.vehicle.add("ego", route_id, departLane="best", departSpeed="max")
-            self._traci.vehicle.setSpeedMode("ego", 7)
         except Exception as exc:
             self.get_logger().error(f"Failed to spawn ego vehicle: {exc}")
             return
@@ -746,7 +755,6 @@ class SumoBridge(Node):
                     self._traci.vehicle.add(
                         vid, route_id, departLane="random", departSpeed="max",
                     )
-                    self._traci.vehicle.setSpeedMode(vid, 7)
                     spawned += 1
                 except Exception:
                     pass   # route/vehicle add failed for this attempt — skip it
@@ -918,7 +926,7 @@ class SumoBridge(Node):
             )
             lanes = []
             for connection in connections:
-                if connection.getDirection() not in {"l", "r", "L", "R", "t"}:
+                if connection.getDirection() not in {"l", "r", "L", "R"}:
                     continue
                 if not all(lane.allows("passenger") for lane in
                            (connection.getFromLane(), connection.getToLane())):
@@ -945,6 +953,21 @@ class SumoBridge(Node):
                 turns.append(lanes)
         return turns
 
+    @staticmethod
+    def _lane_signals(lane):
+        # One lane can have separate phases for straight and turning traffic.
+        links = []
+        for link in lane.getOutgoing():
+            controller = link.getTLSID()
+            index = link.getTLLinkIndex()
+            if (not controller or index < 0 or link.getDirection().lower() == "t"
+                    or not link.allows("passenger") or not link.getToLane().allows("passenger")):
+                continue
+            movement = [controller, index, link.getDirection()]
+            if movement not in links:
+                links.append(movement)
+        return links
+
     def _publish_route_lanes(self, edges: list):
         """Publish per-lane geometry for car3d_bridge — not just the ego's
         own route, but every drivable edge in the surrounding area, the
@@ -969,6 +992,7 @@ class SumoBridge(Node):
         def edge_group(edge, direction: str) -> dict:
             return {
                 "direction": direction,
+                "signal_distance": far_side_distance(edge) if edge.getTLS() else 0,
                 "lanes": [
                     # includeJunctions=False — a real junction is a 2D
                     # polygon, not a clean continuation of the lane's path,
@@ -983,6 +1007,7 @@ class SumoBridge(Node):
                     # straight through the intersection.
                     {
                         "width": lane.getWidth(),
+                        "signals": self._lane_signals(lane),
                         "shape": [list(p) for p in lane.getShape(includeJunctions=False)],
                     }
                     for lane in edge.getLanes()
@@ -1045,11 +1070,38 @@ class SumoBridge(Node):
         self._paused = msg.data
         self._pause_state_pub.publish(Bool(data=self._paused))
 
+    def _install_signal_programs(self):
+        lights = self._traci.trafficlight
+        for controller in self._net.getTrafficLights():
+            name = controller.getID()
+            programs = lights.getAllProgramLogics(name)
+            if not programs or not programs[0].phases:
+                continue
+            phases = signal_phases(controller, programs[0].phases)
+            if phases:
+                logic = lights.Logic("paired", self._traci.constants.TRAFFICLIGHT_TYPE_STATIC,
+                                     0, [lights.Phase(*phase) for phase in phases])
+                lights.setProgramLogic(name, logic)
+                lights.setProgram(name, logic.programID)
+                lights.setPhase(name, 0)
+
+    def _publish_signals(self):
+        key = self._traci.constants.TL_RED_YELLOW_GREEN_STATE
+        states = {
+            controller: values[key]
+            for controller, values in self._traci.trafficlight.getAllSubscriptionResults().items()
+            if key in values
+        }
+        if states != self._last_signals:
+            self._signals_pub.publish(String(data=json.dumps(states)))
+            self._last_signals = states
+
     def _tick(self) -> None:
         if self._paused or not self._sumo_running:
             return
         try:
             self._traci.simulationStep()
+            self._publish_signals()
             self._publish_ego_state()
             self._publish_traffic_vehicles()
         except Exception as exc:
