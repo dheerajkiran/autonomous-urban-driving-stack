@@ -56,9 +56,10 @@ class Car3DBridge(Node):
         self.declare_parameter("ws_port", 8765)
         self._ws_port = self.get_parameter("ws_port").value
 
-        pause_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        # Replay the latest scene and pause state to late subscribers.
+        retained_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._pause_pub = self.create_publisher(Bool, "/simulation/set_paused", 10)
-        self.create_subscription(Bool, "/simulation/paused", self._on_pause_state, pause_qos)
+        self.create_subscription(Bool, "/simulation/paused", self._on_pause_state, retained_qos)
         self._paused: Optional[bool] = None
         self._ego_json: Optional[str] = None
         self._ws_clients: set = set()
@@ -72,12 +73,13 @@ class Car3DBridge(Node):
         # reference — keeps scene coordinates small regardless of where in
         # Tempe the route happens to be.
         self._origin = (0.0, 0.0)
+        self._pending_scene = {}
 
-        self.create_subscription(Route, "/navigation/route", self._on_route, 10)
+        self.create_subscription(Route, "/navigation/route", self._on_route, retained_qos)
         self.create_subscription(VehicleState, "/vehicle/state", self._on_state, 10)
-        self.create_subscription(String, "/navigation/route_lanes", self._on_route_lanes, 10)
-        self.create_subscription(String, "/navigation/route_buildings", self._on_route_buildings, 10)
-        self.create_subscription(String, "/navigation/route_sidewalks", self._on_route_sidewalks, 10)
+        self.create_subscription(String, "/navigation/route_lanes", self._on_route_lanes, retained_qos)
+        self.create_subscription(String, "/navigation/route_buildings", self._on_route_buildings, retained_qos)
+        self.create_subscription(String, "/navigation/route_sidewalks", self._on_route_sidewalks, retained_qos)
         self.create_subscription(String, "/navigation/traffic_vehicles", self._on_traffic_vehicles, 10)
 
         threading.Thread(target=self._run_ws_server, daemon=True).start()
@@ -100,10 +102,16 @@ class Car3DBridge(Node):
         if self._loop is not None:
             asyncio.run_coroutine_threadsafe(self._broadcast(self._route_json), self._loop)
 
+        # DDS can deliver retained topics in any order. Wait for the
+        # route origin before converting geometry to viewer coordinates.
+        for callback, pending in self._pending_scene.items():
+            callback(pending)
+        self._pending_scene.clear()
+
     def _on_route_lanes(self, msg: String) -> None:
-        # sumo_bridge always publishes /navigation/route right before
-        # /navigation/route_lanes for the same spawn, so self._origin is
-        # already current by the time this arrives.
+        if self._route_json is None:
+            self._pending_scene[self._on_route_lanes] = msg
+            return
         try:
             data = json.loads(msg.data)
         except json.JSONDecodeError:
@@ -141,6 +149,9 @@ class Car3DBridge(Node):
             asyncio.run_coroutine_threadsafe(self._broadcast(self._lanes_json), self._loop)
 
     def _on_route_buildings(self, msg: String) -> None:
+        if self._route_json is None:
+            self._pending_scene[self._on_route_buildings] = msg
+            return
         try:
             data = json.loads(msg.data)
         except json.JSONDecodeError:
@@ -159,6 +170,9 @@ class Car3DBridge(Node):
             asyncio.run_coroutine_threadsafe(self._broadcast(self._buildings_json), self._loop)
 
     def _on_route_sidewalks(self, msg: String) -> None:
+        if self._route_json is None:
+            self._pending_scene[self._on_route_sidewalks] = msg
+            return
         try:
             data = json.loads(msg.data)
         except json.JSONDecodeError:

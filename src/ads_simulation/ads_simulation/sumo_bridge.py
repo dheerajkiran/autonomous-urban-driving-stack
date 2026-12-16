@@ -117,18 +117,19 @@ class SumoBridge(Node):
         self._net_path = self._cache_dir / self._net_filename
         self._cfg_path = self._cache_dir / self._cfg_filename
 
-        pause_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self._pause_state_pub = self.create_publisher(Bool, "/simulation/paused", pause_qos)
+        # Replay the latest scene and pause state to late subscribers.
+        retained_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self._pause_state_pub = self.create_publisher(Bool, "/simulation/paused", retained_qos)
         self.create_subscription(Bool, "/simulation/set_paused", self._on_set_paused, 10)
         self._paused = False
         self._pause_state_pub.publish(Bool(data=self._paused))
 
         self._status_pub = self.create_publisher(String, "/simulation/status", 10)
         self._state_pub  = self.create_publisher(VehicleState, "/vehicle/state", 10)
-        self._route_pub  = self.create_publisher(Route, "/navigation/route", 10)
-        self._lanes_pub  = self.create_publisher(String, "/navigation/route_lanes", 10)
-        self._buildings_pub = self.create_publisher(String, "/navigation/route_buildings", 10)
-        self._sidewalks_pub = self.create_publisher(String, "/navigation/route_sidewalks", 10)
+        self._route_pub  = self.create_publisher(Route, "/navigation/route", retained_qos)
+        self._lanes_pub  = self.create_publisher(String, "/navigation/route_lanes", retained_qos)
+        self._buildings_pub = self.create_publisher(String, "/navigation/route_buildings", retained_qos)
+        self._sidewalks_pub = self.create_publisher(String, "/navigation/route_sidewalks", retained_qos)
         self._traffic_pub   = self.create_publisher(String, "/navigation/traffic_vehicles", 10)
 
         self._map_status_sub = self.create_subscription(
@@ -884,14 +885,17 @@ class SumoBridge(Node):
         ]
 
     @staticmethod
-    def _road_footprint(groups: list, junctions: list):
+    def _road_footprint(groups: list, junctions: list, turns=()):
+        from itertools import chain
         from shapely.geometry import LineString, Polygon
         from shapely.ops import unary_union
 
         ribbons = [
             LineString(lane["shape"]).buffer(lane["width"] / 2, cap_style=2, join_style=3)
-            for group in groups
-            for lane in group["lanes"]
+            # Clipped junctions can miss curved internal lanes. Include the
+            # same turn paths used by the dashed markings before tracing curbs.
+            for lanes in chain((group["lanes"] for group in groups), turns)
+            for lane in lanes
             if len(lane["shape"]) >= 2
         ]
         junction_patches = [Polygon(junction["shape"]) for junction in junctions]
@@ -1016,10 +1020,11 @@ class SumoBridge(Node):
         ]
 
         msg = String()
-        pavement = self._road_footprint(groups, junctions)
+        turns = self._route_turn_lanes(edges)
+        pavement = self._road_footprint(groups, junctions, turns)
         msg.data = json.dumps({
             "edges": groups, "junctions": junctions, "pavement": self._polygon_rings(pavement),
-            "turns": self._route_turn_lanes(edges),
+            "turns": turns,
         })
         self._lanes_pub.publish(msg)
         self.get_logger().info(
