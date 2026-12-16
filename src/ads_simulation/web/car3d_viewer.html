@@ -239,7 +239,7 @@ function opposingBoundaryDistance(a, b) {
 }
 
 let laneGroup = null;
-function drawLanes(edgeGroups, pavement) {
+function drawLanes(edgeGroups, pavement, turns = []) {
   if (laneGroup) scene.remove(laneGroup);
   laneGroup = new THREE.Group();
   const innerBoundaries = [];
@@ -298,6 +298,22 @@ function drawLanes(edgeGroups, pavement) {
       // Both boundaries are nearly coincident. Draw the seam once.
       laneGroup.add(markingLine(boundary, centerMat));
       paired.add(closest);
+    }
+  }
+
+  // Turn markings follow the selected movement through the junction.
+  // Draw each shared divider once, using the lane on its right.
+  for (const lanes of turns) {
+    let firstLane = true;
+    for (const lane of lanes) {
+      const points = lane.shape.map(([x, y]) => toScene(x, y, ROAD_HEIGHT));
+      const path = points.filter((point, i) => i === 0 || point.distanceToSquared(points[i - 1]) > 1e-8);
+      if (path.length < 2) continue;
+      laneGroup.add(markingLine(offsetPolyline(path, lane.width / 2), dividerMat));
+      if (firstLane) {
+        laneGroup.add(markingLine(offsetPolyline(path, -lane.width / 2), dividerMat));
+        firstLane = false;
+      }
     }
   }
 
@@ -549,7 +565,7 @@ function connect() {
       trafficCars.clear();
     } else if (msg.type === "lanes") {
       const pavement = msg.pavement || [];
-      drawLanes(msg.edges, pavement);
+      drawLanes(msg.edges, pavement, msg.turns || []);
       drawJunctions(pavement.length ? [] : msg.junctions || []);
     } else if (msg.type === "sidewalks") {
       drawSidewalks(msg.sidewalks);

@@ -127,8 +127,14 @@ class Car3DBridge(Node):
             [[[x - ox, y - oy] for x, y in ring] for ring in polygon]
             for polygon in data.get("pavement", [])
         ]
+        turns = [
+            [{"width": lane["width"], "shape": [[x - ox, y - oy] for x, y in lane["shape"]]}
+             for lane in lanes]
+            for lanes in data.get("turns", [])
+        ]
         self._lanes_json = json.dumps({
             "type": "lanes", "edges": edges, "junctions": junctions, "pavement": pavement,
+            "turns": turns,
         })
 
         if self._loop is not None:

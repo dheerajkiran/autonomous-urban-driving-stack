@@ -867,6 +867,47 @@ class SumoBridge(Node):
         # bridging the gaps between separated carriageways.
         return pavement.buffer(0.2).buffer(-0.2).simplify(0.03, preserve_topology=True)
 
+    def _route_turn_lanes(self, edges: list) -> list:
+        """Return passenger-lane connections for turns on the selected route."""
+        turns = []
+        for source, destination in zip(edges, edges[1:]):
+            incoming = self._junction_net.getEdge(source.getID())
+            outgoing = self._junction_net.getEdge(destination.getID())
+            connections = sorted(
+                incoming.getConnections(outgoing),
+                key=lambda connection: (
+                    connection.getFromLane().getIndex(), connection.getToLane().getIndex()
+                ),
+            )
+            lanes = []
+            for connection in connections:
+                if connection.getDirection() not in {"l", "r", "L", "R", "t"}:
+                    continue
+                if not all(lane.allows("passenger") for lane in
+                           (connection.getFromLane(), connection.getToLane())):
+                    continue
+                if not connection.allows("passenger"):
+                    continue
+                via = connection.getViaLaneID()
+                seen = set()
+                shape = []
+                while via and via not in seen:
+                    seen.add(via)
+                    lane = self._junction_net.getLane(via)
+                    shape.extend(point for i, point in enumerate(lane.getShape())
+                                 if i or not shape or point != shape[-1])
+                    continuation = next(
+                        (link for link in lane.getOutgoing()
+                         if link.getToLane() == connection.getToLane()),
+                        None,
+                    )
+                    via = continuation.getViaLaneID() if continuation else ""
+                if len(shape) >= 2:
+                    lanes.append({"width": connection.getFromLane().getWidth(), "shape": shape})
+            if lanes:
+                turns.append(lanes)
+        return turns
+
     def _publish_route_lanes(self, edges: list):
         """Publish per-lane geometry for car3d_bridge — not just the ego's
         own route, but every drivable edge in the surrounding area, the
@@ -945,6 +986,7 @@ class SumoBridge(Node):
         pavement = self._road_footprint(groups, junctions)
         msg.data = json.dumps({
             "edges": groups, "junctions": junctions, "pavement": self._polygon_rings(pavement),
+            "turns": self._route_turn_lanes(edges),
         })
         self._lanes_pub.publish(msg)
         self.get_logger().info(
