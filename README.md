@@ -89,6 +89,7 @@ Click-to-Drive (S pin -> E pin in viewer, SPACE to confirm)
 │   └── ads_simulation/              # SUMO bridge, ego spawning, 2D viewer, 3D viewer
 │       ├── ads_simulation/
 │       │   ├── sumo_bridge.py       # SUMO process, ego + traffic spawn, lane/building geometry
+│       │   ├── pedestrians.py       # Walking network, pedestrian trips and crosswalk occupancy
 │       │   ├── pygame_viewer.py     # 2D OSM map + click-to-drive UI
 │       │   └── car3d_bridge.py      # WebSocket relay for the 3D viewer
 │       └── web/
@@ -163,9 +164,19 @@ Then open `src/ads_simulation/web/car3d_viewer.html` directly in a browser (work
 
 ### Traffic lights
 
-At signalized junctions with passenger left turns, opposite approaches serve through and right traffic together for 21 seconds, then left turns together for 8 seconds. Each green ends with 3 seconds of yellow and 1 second of all-red clearance. Other movements such as streetcars use separate stages. The ego vehicle and background traffic use SUMO’s default red-light braking and junction priority rules. The 3D viewer draws white stop bars at controlled lane ends and overhead signal heads for each controlled movement. Circular lamps indicate through traffic. Arrows indicate left and right turns. Ego and background routes exclude U-turns at intersections while retaining dead-end exits. Both permissive and protected greens appear green. SUMO handles yielding.
+At signalized junctions with passenger left turns, opposite approaches serve through and right traffic together for 21 seconds, then left turns together for 8 seconds. Vehicle phases end with 3 seconds of yellow and normally 1 second of all-red clearance. Other movements such as streetcars use separate stages. The ego vehicle and background traffic use SUMO’s default red-light braking and junction priority rules. The 3D viewer draws white stop bars at controlled lane ends and overhead signal heads for each controlled movement. Circular lamps indicate through traffic. Arrows indicate left and right turns. Ego and background routes exclude U-turns at intersections while retaining dead-end exits. Both permissive and protected greens appear green. SUMO handles yielding.
 
 The bridge sends lane connections as `[controller ID, link index, direction]` on `/navigation/route_lanes`. The retained `/simulation/traffic_lights` topic carries the latest controller state strings whenever a phase changes. The viewer uses each link index to select its lamp state. Pausing SUMO freezes the signals along with the vehicles. Stop bars stay at the incoming lane ends. Overhead heads face drivers from the far side of each junction, estimated from the exit lanes.
+
+### Pedestrians and crosswalks
+
+Start the stack and select a route through a signalized intersection, such as Mill Avenue and University Drive. In the 3D viewer, watch for zebra markings and pedestrian signals at the corners. A white walking figure permits entry. The orange hand means wait. People already in the crosswalk continue to the other side.
+
+SUMO controls the walkers and vehicles. At junctions with a dedicated pedestrian phase, all vehicle movements turn red for 4 seconds before a 10-second WALK phase. Vehicle lights stay red for at least 4 more seconds and the bridge extends this interval while the crossing is occupied. The pedestrian phase follows the vehicle and transit stages, so it can take a full cycle to appear.
+
+The bridge runs `netconvert` once to build a separate walking network alongside the cached road network. It uses existing footpaths and infers additional sidewalks and crossings from the road geometry. These inferred locations are simulation approximations. The cache regenerates when the source network changes or the configured sidewalk width changes.
+
+Set `pedestrian_count` (default 32) and `sidewalk_width_m` (default 1.5) in `src/ads_simulation/config/simulation_params.yaml`. Walking trips use nearby footpaths and explicitly selected signalized crosswalks. Uncontrolled crossings may also have markings. The bridge sends crossing geometry on `/navigation/route_sidewalks` and pedestrian positions on `/simulation/pedestrians` at 10 Hz of simulation time.
 
 ## Engineering Notes
 

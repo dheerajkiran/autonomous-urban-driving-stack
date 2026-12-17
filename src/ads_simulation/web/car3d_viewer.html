@@ -345,6 +345,7 @@ function lampMaterial(direction, state) {
 
 function updateSignals(states) {
   signalStates = states;
+  updateWalkSigns();
   for (const {face, link} of signalHeads) {
     const [id, index, direction] = link;
     const state = (states[id]?.[index] || "o").toLowerCase();
@@ -512,15 +513,206 @@ const SIDEWALK_HEIGHT = ROAD_HEIGHT + 0.05;
 const sidewalkMat = new THREE.MeshStandardMaterial({ color: 0x5c626b, side: THREE.DoubleSide });
 
 let sidewalkGroup = null;
-function drawSidewalks(sidewalks) {
-  if (sidewalkGroup) scene.remove(sidewalkGroup);
+function drawSidewalks(sidewalks, crossings, posts) {
+  if (sidewalkGroup) {
+    scene.remove(sidewalkGroup);
+    for (const child of sidewalkGroup.children) {
+      if (child.isMesh) child.geometry.dispose();
+    }
+  }
   sidewalkGroup = new THREE.Group();
   for (const polygon of sidewalks) {
     const rings = typeof polygon[0]?.[0] === "number" ? [polygon] : polygon;
     if (!rings[0] || rings[0].length < 3) continue;
     sidewalkGroup.add(new THREE.Mesh(buildSurfacePolygon(rings, SIDEWALK_HEIGHT), sidewalkMat));
   }
+  drawCrossings(crossings, posts);
   scene.add(sidewalkGroup);
+}
+
+// Crosswalks follow SUMO's crossing centerlines. Batch all the stripes
+// into one geometry so a city block doesn't add hundreds of draw calls.
+let walkSigns = [];
+const signTextures = new Map();
+function walkFace(walk) {
+  if (signTextures.has(walk)) return signTextures.get(walk);
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = 160;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#10151a";
+  ctx.fillRect(0, 0, 160, 160);
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = "#c9ced3";
+  ctx.strokeRect(3, 3, 154, 154);
+  ctx.strokeStyle = ctx.fillStyle = walk ? "#e5fff4" : "#ff6635";
+  ctx.lineWidth = 13;
+  ctx.lineCap = ctx.lineJoin = "round";
+  ctx.beginPath();
+  if (walk) {
+    ctx.arc(87, 31, 12, 0, 2 * Math.PI);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(44, 77); ctx.lineTo(58, 57); ctx.lineTo(83, 50);
+    ctx.lineTo(96, 71); ctx.lineTo(116, 80);
+    ctx.moveTo(83, 50); ctx.lineTo(73, 86); ctx.lineTo(52, 129);
+    ctx.moveTo(73, 86); ctx.lineTo(98, 102); ctx.lineTo(108, 129);
+    ctx.stroke();
+  } else {
+    ctx.fillRect(52, 65, 66, 47);
+    ctx.arc(85, 101, 33, 0, Math.PI);
+    ctx.fill();
+    [39, 25, 32, 46].forEach((y, i) => {
+      ctx.beginPath(); ctx.moveTo(59 + i * 17, y);
+      ctx.lineTo(59 + i * 17, 78); ctx.stroke();
+    });
+    ctx.beginPath(); ctx.moveTo(37, 74); ctx.lineTo(63, 115); ctx.stroke();
+  }
+  const mat = new THREE.MeshBasicMaterial({map: new THREE.CanvasTexture(canvas)});
+  signTextures.set(walk, mat);
+  return mat;
+}
+
+const signPanel = new THREE.PlaneGeometry(0.68, 0.68);
+function updateWalkSigns() {
+  for (const {face, id, index} of walkSigns) {
+    const state = signalStates[id]?.[index];
+    face.material = walkFace(state === "G" || state === "g");
+  }
+}
+
+function drawCrossings(crossings, posts) {
+  walkSigns = [];
+  const vertices = [];
+  for (const {shape, width} of crossings) {
+    const path = new THREE.CurvePath();
+    const points = shape.map(([x, y]) => toScene(x, y, ROAD_HEIGHT + 0.042));
+    for (let i = 1; i < points.length; i++) {
+      path.add(new THREE.LineCurve3(points[i - 1], points[i]));
+    }
+    const length = path.getLength();
+    if (length < 1) continue;
+    const count = Math.max(1, Math.floor(length / 0.95));
+    for (let i = 0; i < count; i++) {
+      const a = path.getPoint((i + 0.24) / count);
+      const b = path.getPoint((i + 0.76) / count);
+      const across = new THREE.Vector3(b.z - a.z, 0, a.x - b.x).setLength(width * 0.43);
+      const left = a.clone().add(across), right = b.clone().sub(across);
+      for (const v of [left, a.clone().sub(across), right, right, b.clone().add(across), left]) {
+        vertices.push(v.x, v.y, v.z);
+      }
+    }
+  }
+  // One physical pole per sidewalk corner, with a face toward each crossing.
+  for (const {position, faces} of posts) {
+    const pole = new THREE.Group();
+    pole.position.copy(toScene(...position, SIDEWALK_HEIGHT));
+    signalPart(pole, signalSteel, 0, 1.32, 0, 0.1, 2.64, 0.1);
+    for (const [id, index, bearing] of faces) {
+      const head = new THREE.Group();
+      head.rotation.y = bearing + Math.PI / 2;
+      signalPart(head, signalCase, 0, 2.18, 0.27, 0.74, 0.74, 0.22);
+      const face = new THREE.Mesh(signPanel, signalCase);
+      face.position.set(0, 2.18, 0.39);
+      head.add(face);
+      pole.add(head);
+      walkSigns.push({face, id, index});
+    }
+    sidewalkGroup.add(pole);
+  }
+  if (vertices.length) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(vertices, 3));
+    sidewalkGroup.add(new THREE.Mesh(geometry, roadEdgeMat));
+  }
+  updateWalkSigns();
+}
+
+// Positions, facing and speed come from SUMO. Drive the gait from distance
+// travelled rather than wall time, so waiting and paused walkers stand still.
+const walkers = new Map();
+const walkerMaterials = new Map();
+const walkerSphere = new THREE.SphereGeometry(0.5, 10, 8);
+const walkerLimb = new THREE.CylinderGeometry(0.48, 0.43, 1, 8);
+function walkerPart(parent, geometry, color, x, y, z, w, h, d) {
+  if (!walkerMaterials.has(color)) {
+    walkerMaterials.set(color, new THREE.MeshStandardMaterial({color}));
+  }
+  const part = new THREE.Mesh(geometry, walkerMaterials.get(color));
+  part.position.set(x, y, z);
+  part.scale.set(w, h, d);
+  parent.add(part);
+  return part;
+}
+
+function makeWalker(id) {
+  const root = new THREE.Group();
+  const seed = Number(id.split("_").pop()) || 0;
+  const shirt = [0xeb6944, 0x319daf, 0xe4ae40, 0x816bc4, 0x60ab81, 0xdcdad1][seed % 6];
+  const skin = [0xac6b49, 0xefbb8c, 0x754631, 0xd38c62][seed % 4];
+  const pants = seed % 3 ? 0x25334c : 0x544745;
+  root.scale.setScalar(0.94 + (seed % 7) * 0.02);
+  const body = new THREE.Group();
+  root.add(body);
+  walkerPart(body, walkerLimb, shirt, 0, 1.16, 0, 0.31, 0.58, 0.44);
+  walkerPart(body, walkerSphere, shirt, 0, 1.42, 0, 0.30, 0.18, 0.45);
+  walkerPart(body, walkerLimb, skin, 0, 1.52, 0, 0.13, 0.12, 0.13);
+  walkerPart(body, walkerSphere, skin, 0.02, 1.67, 0, 0.23, 0.29, 0.22);
+  walkerPart(body, walkerSphere, 0x352722, -0.01, 1.75, 0, 0.25, 0.17, 0.24);
+  const limbs = [];
+  for (const side of [-1, 1]) {
+    const hip = new THREE.Group(), knee = new THREE.Group(), arm = new THREE.Group();
+    hip.position.set(0, 0.91, side * 0.105);
+    knee.position.y = -0.42;
+    arm.position.set(0, 1.4, side * 0.23);
+    body.add(hip, arm);
+    hip.add(knee);
+    walkerPart(hip, walkerLimb, pants, 0, -0.21, 0, 0.17, 0.44, 0.17);
+    walkerPart(knee, walkerLimb, pants, 0, -0.2, 0, 0.13, 0.43, 0.13);
+    walkerPart(knee, walkerSphere, 0x151d26, 0.05, -0.43, 0, 0.27, 0.12, 0.15);
+    walkerPart(arm, walkerLimb, shirt, 0, -0.14, 0, 0.14, 0.31, 0.14);
+    walkerPart(arm, walkerLimb, skin, 0.045, -0.45, 0, 0.1, 0.34, 0.1).rotation.z = 0.28;
+    limbs.push({side, hip, knee, arm});
+  }
+  scene.add(root);
+  return {root, body, limbs, phase: seed, target: root.position.clone(), speed: 0};
+}
+
+function updateWalkers(people) {
+  const present = new Set();
+  for (const person of people) {
+    present.add(person.id);
+    const walker = walkers.get(person.id) || makeWalker(person.id);
+    walker.target.copy(toScene(person.x, person.y, SIDEWALK_HEIGHT));
+    if (!walkers.has(person.id) || walker.root.position.distanceTo(walker.target) > 2) {
+      walker.root.position.copy(walker.target);
+    }
+    walker.speed = person.speed;
+    walker.root.rotation.y = person.heading;
+    walkers.set(person.id, walker);
+  }
+  for (const [id, walker] of walkers) {
+    if (!present.has(id)) {
+      scene.remove(walker.root);
+      walkers.delete(id);
+    }
+  }
+}
+
+function animateWalkers() {
+  for (const walker of walkers.values()) {
+    const {root, target, limbs, body} = walker;
+    const distance = root.position.distanceTo(target) * 0.48;
+    root.position.lerp(target, 0.48);
+    walker.phase += distance * 4.4;
+    const stride = Math.min(1, walker.speed / 1.3);
+    body.position.y = -0.035 * stride * Math.sin(walker.phase) ** 2;
+    for (const {side, hip, knee, arm} of limbs) {
+      const swing = side * Math.sin(walker.phase) * stride;
+      hip.rotation.z = swing * 0.43;
+      knee.rotation.z = -Math.max(0, side * Math.cos(walker.phase)) * stride * 0.6;
+      arm.rotation.z = -swing * 0.36;
+    }
+  }
 }
 
 // ── Buildings ────────────────────────────────────────────────────────────
@@ -654,6 +846,7 @@ viewToggleBtn.addEventListener("click", () => {
 });
 controls.enabled = false;   // starts in "follow" mode
 
+let paused = false;
 function animate() {
   requestAnimationFrame(animate);
   // Before the ego spawns, follow the scene origin (routes are recentered
@@ -676,6 +869,7 @@ function animate() {
     controls.target.lerp(followPoint, 0.2);
     controls.update();
   }
+  if (!paused) animateWalkers();
   renderer.render(scene, camera);
 }
 animate();
@@ -690,7 +884,6 @@ window.addEventListener("resize", () => {
 let ws = null;
 const pauseBtn = document.getElementById("pauseBtn");
 let pauseAvailable = false;
-let paused = false;
 
 function updatePauseButton(state) {
   paused = state === true;
@@ -736,6 +929,7 @@ function connect() {
       car.visible = false;
       for (const mesh of trafficCars.values()) scene.remove(mesh);
       trafficCars.clear();
+      updateWalkers([]);
     } else if (msg.type === "signals") {
       updateSignals(msg.states);
     } else if (msg.type === "lanes") {
@@ -743,7 +937,9 @@ function connect() {
       drawLanes(msg.edges, pavement, msg.turns || []);
       drawJunctions(pavement.length ? [] : msg.junctions || []);
     } else if (msg.type === "sidewalks") {
-      drawSidewalks(msg.sidewalks);
+      drawSidewalks(msg.sidewalks, msg.crossings || [], msg.posts || []);
+    } else if (msg.type === "pedestrians") {
+      updateWalkers(msg.people);
     } else if (msg.type === "buildings") {
       drawBuildings(msg.buildings, msg.profiles);
     } else if (msg.type === "ego") {

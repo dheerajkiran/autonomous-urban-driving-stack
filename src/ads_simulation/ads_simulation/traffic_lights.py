@@ -35,7 +35,7 @@ def restrict_turnarounds(edges):
                 del outgoing[dest]
 
 
-def signal_phases(controller, original):
+def signal_phases(controller, original, crossings=()):
     """Pair opposing approaches at each junction, serving through before left."""
     size = len(original[0].state)
     approaches = {}
@@ -56,7 +56,7 @@ def signal_phases(controller, original):
                 direction = link.getDirection().lower()
                 if direction != "t":
                     approaches.setdefault(edge, (set(), set()))[direction == "l"].add(index)
-    if not approaches or not any(left for _, left in approaches.values()):
+    if not approaches or (not crossings and not any(left for _, left in approaches.values())):
         return []
 
     phases = []
@@ -105,9 +105,15 @@ def signal_phases(controller, original):
     # original combinations, without reintroducing permissive left turns.
     auxiliary = set()
     for phase in original:
-        state = "".join(c if i not in road and c in "Gg" else "r"
+        state = "".join(c if i not in road and i not in crossings and c in "Gg" else "r"
                         for i, c in enumerate(phase.state))
         if state != "r" * size and state not in auxiliary:
             add_stage(state, phase.duration)
             auxiliary.add(state)
+    if crossings:
+        # Give the last vehicles time to exit, then admit pedestrians only.
+        # The bridge holds the final all-red while a crossing is occupied.
+        phases[-1] = (4, "r" * size)
+        phases.append((10, "".join("G" if i in crossings else "r" for i in range(size))))
+        phases.append((4, "r" * size))
     return phases

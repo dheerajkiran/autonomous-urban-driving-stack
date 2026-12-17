@@ -18,7 +18,8 @@ Subscribes
 /navigation/route            (ads_interfaces/msg/Route)  — published by sumo_bridge on ego spawn
 /navigation/route_lanes      (std_msgs/String)  — JSON per-lane geometry for the same route
 /navigation/route_buildings  (std_msgs/String)  — JSON building footprints near the same route
-/navigation/route_sidewalks  (std_msgs/String)  — JSON sidewalk ribbon polygons near the same route
+/navigation/route_sidewalks  (std_msgs/String)  — JSON sidewalks, crosswalks and signal links
+/simulation/pedestrians      (std_msgs/String)  — SUMO pedestrian positions at 10 Hz
 /navigation/traffic_vehicles (std_msgs/String)  — JSON background traffic state, every sim tick
 /vehicle/state                (ads_interfaces/msg/VehicleState)
 
@@ -75,6 +76,8 @@ class Car3DBridge(Node):
         self._origin = (0.0, 0.0)
         self._pending_scene = {}
         self._signals_json = None
+        self._people_json = None
+        self.create_subscription(String, "/simulation/pedestrians", self._on_people, 10)
         self.create_subscription(String, "/simulation/traffic_lights", self._on_signals, retained_qos)
 
         self.create_subscription(Route, "/navigation/route", self._on_route, retained_qos)
@@ -98,6 +101,7 @@ class Car3DBridge(Node):
         ox, oy = msg.waypoints[0].x, msg.waypoints[0].y
         self._origin = (ox, oy)
         self._ego_json = None
+        self._people_json = None
         points = [[wp.x - ox, wp.y - oy] for wp in msg.waypoints]
         self._route_json = json.dumps({"type": "route", "points": points})
 
@@ -187,10 +191,31 @@ class Car3DBridge(Node):
              for ring in ([polygon] if isinstance(polygon[0][0], (int, float)) else polygon)]
             for polygon in data.get("sidewalks", []) if polygon and polygon[0]
         ]
-        self._sidewalks_json = json.dumps({"type": "sidewalks", "sidewalks": sidewalks})
+        crossings = [
+            {**c, "shape": [[x - ox, y - oy] for x, y in c["shape"]]}
+            for c in data.get("crossings", [])
+        ]
+        posts = [
+            {"position": [p["position"][0] - ox, p["position"][1] - oy], "faces": p["faces"]}
+            for p in data.get("posts", [])
+        ]
+        self._sidewalks_json = json.dumps({"type": "sidewalks", "sidewalks": sidewalks,
+                                          "crossings": crossings, "posts": posts})
 
         if self._loop is not None:
             asyncio.run_coroutine_threadsafe(self._broadcast(self._sidewalks_json), self._loop)
+
+    def _on_people(self, msg: String) -> None:
+        if self._route_json is None:
+            return
+        data = json.loads(msg.data)
+        ox, oy = self._origin
+        for person in data["people"]:
+            person["x"] -= ox
+            person["y"] -= oy
+        self._people_json = json.dumps({"type": "pedestrians", **data})
+        if self._loop is not None:
+            asyncio.run_coroutine_threadsafe(self._broadcast(self._people_json), self._loop)
 
     def _on_traffic_vehicles(self, msg: String) -> None:
         try:
@@ -278,6 +303,8 @@ class Car3DBridge(Node):
                     await websocket.send(self._sidewalks_json)
                 if self._signals_json:
                     await websocket.send(self._signals_json)
+                if self._people_json:
+                    await websocket.send(self._people_json)
                 if self._traffic_json:
                     await websocket.send(self._traffic_json)
                 if self._ego_json:

@@ -43,16 +43,8 @@ Publishes
                                                    route needs. Runs in a background thread so the
                                                    network round-trip never blocks ego spawning.
                                                    Raw SUMO x/y, for car3d_bridge only.
-/navigation/route_sidewalks (std_msgs/String)  — JSON sidewalk ribbon polygons near the current
-                                                   route: {"sidewalks": [[[x,y], ...], ...]}.
-                                                   Same live-Overpass-fetch, same padded bbox, same
-                                                   background thread as route_buildings — OSM's
-                                                   footway ways are centerlines, buffered here into
-                                                   a fixed-width ribbon polygon so car3d_viewer can
-                                                   render them as flat paved strips like it does
-                                                   junction patches. Visual only — no SUMO pedestrian
-                                                   infrastructure or agents involved. Raw SUMO x/y,
-                                                   for car3d_bridge only.
+/navigation/route_sidewalks (std_msgs/String) — SUMO sidewalks, walking areas, and crosswalks
+/simulation/pedestrians (std_msgs/String) — live walker positions, headings, and speeds
 /navigation/traffic_vehicles (std_msgs/String)  — JSON state for ambient traffic, published
                                                     every tick: {"vehicles": [{"id":, "x":, "y":,
                                                     "heading":, "speed":}, ...]}. Hundreds of
@@ -74,6 +66,7 @@ import random
 import threading
 from pathlib import Path
 
+from ads_simulation.pedestrians import Pedestrians, roadside, walking_network
 from ads_simulation.traffic_lights import far_side_distance, restrict_turnarounds, signal_phases
 from typing import Optional
 
@@ -100,6 +93,7 @@ class SumoBridge(Node):
         self.declare_parameter("building_search_pad_deg", 0.0006)   # ~60m
         self.declare_parameter("sidewalk_width_m", 1.5)
         self.declare_parameter("road_context_pad_m", 450.0)
+        self.declare_parameter("pedestrian_count", 32)
         self.declare_parameter("ambient_traffic_count", 300)
         self.declare_parameter("ambient_spawn_batch", 10)
 
@@ -132,6 +126,7 @@ class SumoBridge(Node):
         self._lanes_pub  = self.create_publisher(String, "/navigation/route_lanes", retained_qos)
         self._buildings_pub = self.create_publisher(String, "/navigation/route_buildings", retained_qos)
         self._sidewalks_pub = self.create_publisher(String, "/navigation/route_sidewalks", retained_qos)
+        self._people_pub = self.create_publisher(String, "/simulation/pedestrians", 10)
         self._signals_pub = self.create_publisher(String, "/simulation/traffic_lights", retained_qos)
         self._traffic_pub   = self.create_publisher(String, "/navigation/traffic_vehicles", 10)
 
@@ -151,7 +146,6 @@ class SumoBridge(Node):
         self._junction_net = None
         self._all_drivable_edges: Optional[list] = None   # cached once, on net load
         self._pending_goal: Optional[dict] = None
-        self._sidewalk_request = 0
         self._route_counter = 0
         self._ambient_counter = 0
 
@@ -236,15 +230,30 @@ class SumoBridge(Node):
 
         sumo_binary = "sumo-gui" if self._use_gui else "sumo"
 
+        try:
+            import sumolib
+            self._net_path = walking_network(self._cache_dir / self._net_filename, self._sidewalk_width_m)
+            # The SAX reader resolves crossingEdges in endDocument. The
+            # fast reader in SUMO 1.29 leaves getCrossingEdges() empty.
+            self._junction_net = sumolib.net.readNet(
+                str(self._net_path), withInternal=True, withPedestrianConnections=True, lxml=False)
+            self._walkers = Pedestrians(
+                self._junction_net, self.get_parameter("pedestrian_count").value, self._sidewalk_width_m)
+        except Exception as exc:
+            self.get_logger().error(f"Cannot prepare walking network: {exc}")
+            self._publish_status("ERROR")
+            return
+
         use_cfg = self._cfg_path.exists()
-        base_args = (
-            [sumo_binary, "-c", str(self._cfg_path)] if use_cfg
-            else [sumo_binary, "--net-file", str(self._net_path)]
-        )
+        base_args = [sumo_binary]
+        if use_cfg:
+            base_args += ["-c", str(self._cfg_path)]
+        base_args += ["--net-file", str(self._net_path)]
 
         sumo_cmd = base_args + [
             "--no-step-log", "--no-warnings", "--start",
             "--ignore-route-errors",
+            "--collision.check-junctions", "--intermodal-collision.action", "warn",
             f"--step-length={self._step_length}",
             "--time-to-teleport=-1",
         ]
@@ -260,19 +269,17 @@ class SumoBridge(Node):
                     controller, [traci.constants.TL_RED_YELLOW_GREEN_STATE]
                 )
             self._sumo_running = True
+            if not self._load_net():
+                raise RuntimeError("Cannot load the walking network for routing")
+            self._install_signal_programs()
             self._publish_status("RUNNING")
             self.get_logger().info(
                 f"SUMO started — cfg={'yes' if use_cfg else 'no'}, gui={self._use_gui}"
             )
-            # Load the network now, synchronously, so the first pin-placement
-            # doesn't stall behind a multi-second XML parse — sumolib.net.readNet()
-            # on a network this size blocks the whole single-threaded executor,
-            # including the mission_confirm subscription, if deferred to first use.
-            if self._load_net():
-                self._install_signal_programs()
             if self._pending_goal is not None:
                 self._preview_route(self._pending_goal)
         except Exception as exc:
+            self._stop_sumo()
             self.get_logger().error(f"Failed to start SUMO: {exc}")
             self._publish_status("ERROR")
 
@@ -438,12 +445,13 @@ class SumoBridge(Node):
         route_msg.current_waypoint_index = 0
 
         self._route_pub.publish(route_msg)
-        self._sidewalk_request += 1
         pavement = self._publish_route_lanes(edges)
-        self._sidewalks_pub.publish(String(data='{"sidewalks": []}'))
+        sidewalks, crossings, posts = self._walkers.scene(edges, pavement)
+        self._sidewalks_pub.publish(String(data=json.dumps({
+            "sidewalks": self._polygon_rings(sidewalks), "crossings": crossings, "posts": posts,
+        })))
         if spawn:
             self._publish_route_buildings(waypoints)
-            self._publish_route_sidewalks(waypoints, pavement, self._sidewalk_request)
 
     def _publish_route_buildings(self, waypoints: list) -> None:
         """Kick off a background fetch of building footprints near the route.
@@ -552,136 +560,6 @@ class SumoBridge(Node):
         })
         self._buildings_pub.publish(msg)
         self.get_logger().info(f"Published {len(buildings)} building footprints near route.")
-
-    def _publish_route_sidewalks(self, waypoints: list, pavement, request_id: int) -> None:
-        """Kick off a background fetch of sidewalk footpaths near the route.
-
-        Same rationale and same padded-bbox/background-thread pattern as
-        _publish_route_buildings — routes are picked interactively, so there's
-        no way to know ahead of time which sidewalks to show.
-        """
-        lats = [wp.latitude for wp in waypoints]
-        lons = [wp.longitude for wp in waypoints]
-        pad = self._building_pad_deg
-        bbox = (min(lats) - pad, min(lons) - pad, max(lats) + pad, max(lons) + pad)
-        threading.Thread(
-            target=self._fetch_and_publish_sidewalks, args=(bbox, pavement, request_id), daemon=True
-        ).start()
-
-    def _fetch_and_publish_sidewalks(self, bbox: tuple, pavement, request_id: int) -> None:
-        import xml.etree.ElementTree as ET
-
-        try:
-            root = ET.parse(self._cache_dir / "tempe.osm").getroot()
-        except (OSError, ET.ParseError):
-            root = None
-        if root is None or root.find("./way/tag[@v='footway']") is None:
-            root = self._fetch_sidewalk_xml(bbox)
-        if root is None or request_id != self._sidewalk_request:
-            return
-
-        south, west, north, east = bbox
-        nodes = {}
-        for node in root.findall("node"):
-            try:
-                nodes[node.get("id")] = (float(node.get("lat")), float(node.get("lon")))
-            except (TypeError, ValueError):
-                continue
-
-        from shapely.geometry import LineString
-
-        clearance = pavement.buffer(0.15)
-        half_width = self._sidewalk_width_m / 2.0
-        sidewalks = []
-        for way in root.findall("way"):
-            if not any(
-                tag.get("k") == "highway" and tag.get("v") == "footway"
-                for tag in way.findall("tag")
-            ) or way.find("./tag[@v='crossing']") is not None:
-                continue
-            coordinates = [nodes[nd.get("ref")] for nd in way.findall("nd") if nd.get("ref") in nodes]
-            if len(coordinates) < 2:
-                continue
-            lats, lons = zip(*coordinates)
-            if max(lats) < south or min(lats) > north or max(lons) < west or min(lons) > east:
-                continue
-            centerline = [self._net.convertLonLat2XY(lon, lat) for lat, lon in coordinates]
-            path = LineString(centerline).simplify(0.12)
-            ribbon = path.buffer(half_width, cap_style=2, join_style=1)
-            if any(tag.get("k") == "footway" and tag.get("v") == "sidewalk" for tag in way.findall("tag")):
-                ribbon = self._align_sidewalk(path, ribbon, pavement, half_width)
-            sidewalks.extend(self._polygon_rings(ribbon.difference(clearance)))
-
-        if request_id != self._sidewalk_request:
-            return
-        msg = String()
-        msg.data = json.dumps({"sidewalks": sidewalks})
-        self._sidewalks_pub.publish(msg)
-        self.get_logger().info(f"Fetched {len(sidewalks)} sidewalk segments near route.")
-
-    @staticmethod
-    def _align_sidewalk(path, ribbon, pavement, half_width: float):
-        """Follow the road edge for a sidewalk already tracking that edge."""
-        from statistics import median
-        from shapely.ops import substring
-
-        if path.length < 5:
-            return ribbon
-        samples = [path.interpolate(i / 8, normalized=True) for i in range(9)]
-        setbacks = [pavement.boundary.distance(point) for point in samples]
-        setback = median(setbacks)
-        if not 0.3 <= setback <= 5 or max(setbacks) - min(setbacks) > 0.7:
-            return ribbon
-
-        offset = pavement.buffer(max(setback, half_width + 0.15)).boundary
-        for edge in getattr(offset, "geoms", (offset,)):
-            stations = [edge.project(point) for point in samples]
-            if not (stations == sorted(stations) or stations == sorted(stations, reverse=True)):
-                continue
-            if any(edge.distance(point) > 0.4 for point in samples):
-                continue
-            start, end = stations[0], stations[-1]
-            if not 0.9 * path.length <= abs(end - start) <= 1.1 * path.length:
-                continue
-            return substring(edge, start, end).buffer(half_width, cap_style=2, join_style=1)
-        return ribbon
-
-    def _fetch_sidewalk_xml(self, bbox: tuple):
-        south, west, north, east = bbox
-        query = (
-            "[out:xml][timeout:60];"
-            f'way["highway"="footway"]["footway"!="crossing"]({south},{west},{north},{east});'
-            "(._;>;);"
-            "out body;"
-        )
-        import requests
-        response = None
-        # One retry: Overpass is a shared, unauthenticated public API that
-        # occasionally 504s under load — a single retry clears most of those
-        # without adding much latency, since the fetch already runs off the
-        # main thread and doesn't block ego spawning.
-        for attempt in range(2):
-            try:
-                response = requests.post(
-                    "https://overpass-api.de/api/interpreter",
-                    data={"data": query},
-                    headers={"User-Agent": "autonomous-driving-stack/0.1 (portfolio project)"},
-                    timeout=60,
-                )
-                response.raise_for_status()
-                break
-            except Exception as exc:
-                if attempt == 1:
-                    self.get_logger().warn(f"Sidewalk fetch failed (non-fatal): {exc}")
-                    return
-                self.get_logger().warn(f"Sidewalk fetch failed, retrying once: {exc}")
-
-        try:
-            import xml.etree.ElementTree as ET
-            return ET.fromstring(response.content)
-        except Exception as exc:
-            self.get_logger().warn(f"Failed to parse sidewalk response: {exc}")
-            return
 
     def _reverse_edges(self, edges: list) -> list:
         """Look up each edge's paired opposite-direction edge, in order.
@@ -851,6 +729,17 @@ class SumoBridge(Node):
         if patch.is_empty or patch.area < 0.05:
             patch = envelope
 
+        # SUMO includes pedestrian waiting areas inside its junction outline.
+        # Cut curb corners out of that fill, leaving vehicle ribbons intact.
+        for area in node.getIncoming():
+            if area.getFunction() != "walkingarea":
+                continue
+            if not any(roadside(e) for e in [*area.getIncoming(), *area.getOutgoing()]):
+                continue
+            outline = area.getLane(0).getShape()
+            if len(outline) >= 3:
+                patch = patch.difference(Polygon(outline).convex_hull)
+
         # A skewed lane transition can curve outside the clipped curb
         # polygon. Cover its actual through-lanes without filling the
         # space between carriageways or drawing across turn-only lanes.
@@ -910,7 +799,9 @@ class SumoBridge(Node):
         pavement = unary_union(ribbons + junction_patches)
         # Close sub-meter seams between lane ribbons and patches without
         # bridging the gaps between separated carriageways.
-        return pavement.buffer(0.2).buffer(-0.2).simplify(0.03, preserve_topology=True)
+        pavement = pavement.buffer(0.2).buffer(-0.2)
+        # Round the narrow tips left where corner cutouts meet a junction.
+        return pavement.buffer(-1.05).buffer(2.05).buffer(-1.0).simplify(0.025, preserve_topology=True)
 
     def _route_turn_lanes(self, edges: list) -> list:
         """Return passenger-lane connections for turns on the selected route."""
@@ -1030,9 +921,6 @@ class SumoBridge(Node):
             direction = "reverse" if edge.getID() in reverse_ids else "forward"
             groups.append(edge_group(edge, direction))
 
-        if self._junction_net is None:
-            import sumolib
-            self._junction_net = sumolib.net.readNet(str(self._net_path), withInternal=True)
         approaches_by_node = {}
         for road_edge in unique_edges:
             edge = self._junction_net.getEdge(road_edge.getID())
@@ -1077,13 +965,16 @@ class SumoBridge(Node):
             programs = lights.getAllProgramLogics(name)
             if not programs or not programs[0].phases:
                 continue
-            phases = signal_phases(controller, programs[0].phases)
+            crossings = self._walkers.links.get(name, ())
+            phases = signal_phases(controller, programs[0].phases, crossings)
             if phases:
                 logic = lights.Logic("paired", self._traci.constants.TRAFFICLIGHT_TYPE_STATIC,
                                      0, [lights.Phase(*phase) for phase in phases])
                 lights.setProgramLogic(name, logic)
                 lights.setProgram(name, logic.programID)
                 lights.setPhase(name, 0)
+                if crossings:
+                    self._walkers.clearance[name] = len(phases) - 1
 
     def _publish_signals(self):
         key = self._traci.constants.TL_RED_YELLOW_GREEN_STATE
@@ -1101,6 +992,9 @@ class SumoBridge(Node):
             return
         try:
             self._traci.simulationStep()
+            people = self._walkers.step(self._traci)
+            if people is not None:
+                self._people_pub.publish(String(data=json.dumps(people)))
             self._publish_signals()
             self._publish_ego_state()
             self._publish_traffic_vehicles()

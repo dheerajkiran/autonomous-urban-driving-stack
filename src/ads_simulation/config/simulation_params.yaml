@@ -12,5 +12,7 @@ sumo_bridge:
                                          # (generous — map clicks rarely land exactly on-road)
     building_search_pad_deg: 0.0006     # ~60m padding around the route when fetching nearby
                                          # buildings from Overpass, for the 3D viewer
+    pedestrian_count: 32               # Concurrent SUMO walkers near the route
+    sidewalk_width_m: 1.5              # Width for generated sidewalks
     background_traffic_count: 4         # Vehicles spawned on the route's reverse-direction
                                          # edges each time the ego spawns, for the 3D viewer
